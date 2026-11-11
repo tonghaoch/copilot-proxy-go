@@ -24,6 +24,7 @@ type TokenBudget struct {
 	inFlight              int
 	blocked               string
 	conservativeEstimates int64
+	providerSpent         map[string]int64
 }
 
 type BudgetAdmission struct {
@@ -43,6 +44,8 @@ type BudgetSnapshot struct {
 	AccountingPaused      bool    `json:"accounting_paused,omitempty"`
 	Reason                string  `json:"reason,omitempty"`
 	ConservativeEstimates int64   `json:"conservative_estimates"`
+	// ProviderSpentUSD splits this process's estimate (excluding restored spend) by provider.
+	ProviderSpentUSD map[string]float64 `json:"provider_spent_usd,omitempty"`
 }
 
 func NewTokenBudget(limitUSD float64) (*TokenBudget, error) {
@@ -213,6 +216,10 @@ func (b *TokenBudget) Complete(admission *BudgetAdmission, rec RequestRecord) {
 	}
 	b.spent += totalCost
 	b.reserved += totalReserve
+	if b.providerSpent == nil {
+		b.providerSpent = make(map[string]int64)
+	}
+	b.providerSpent[Provider(admission.backend)] += totalCost
 	if totalReserve > 0 {
 		if retryPause == "" {
 			b.conservativeEstimates += rec.UncertainRetries
@@ -277,7 +284,19 @@ func (b *TokenBudget) Snapshot() BudgetSnapshot {
 		RemainingUSD: float64(remaining) / nanoUSD, InFlight: b.inFlight,
 		Blocked: reason != "", AccountingPaused: accountingPaused, Reason: reason,
 		ConservativeEstimates: b.conservativeEstimates,
+		ProviderSpentUSD:      providerUSD(b.providerSpent),
 	}
+}
+
+func providerUSD(spent map[string]int64) map[string]float64 {
+	if len(spent) == 0 {
+		return nil
+	}
+	out := make(map[string]float64, len(spent))
+	for provider, nanos := range spent {
+		out[provider] = float64(nanos) / nanoUSD
+	}
+	return out
 }
 
 func estimateIncompleteTokenCost(model Model, rec RequestRecord) (int64, error) {
