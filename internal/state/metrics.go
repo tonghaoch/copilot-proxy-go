@@ -11,7 +11,7 @@ type RequestRecord struct {
 	Endpoint            string    `json:"endpoint"`     // messages, chat_completions, responses, embeddings
 	Model               string    `json:"model"`        // original model requested
 	RoutedModel         string    `json:"routed_model"` // after small-model routing
-	Backend             string    `json:"backend"`      // messages, responses, chat_completions
+	Backend             string    `json:"backend"`      // anthropic, messages, responses, chat_completions
 	RequestType         string    `json:"request_type"` // normal, compact, warmup
 	Initiator           string    `json:"initiator"`    // user, agent
 	HasVision           bool      `json:"has_vision"`
@@ -37,6 +37,8 @@ type RequestRecord struct {
 	CacheWriteDetailsKnown bool                  `json:"cache_write_details_known,omitempty"`
 	CacheWriteUsageKnown   bool                  `json:"-"`
 	UsageIterations        []TokenUsageIteration `json:"-"`
+	MultiIterationRisk     bool                  `json:"-"`
+	RequireIterations      bool                  `json:"-"`
 	UsageAccountingError   string                `json:"-"`
 }
 
