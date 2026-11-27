@@ -235,6 +235,22 @@ func TestBudgetSeparatesReportedUsageFromUncertainRetries(t *testing.T) {
 	}
 }
 
+func TestBudgetPausesForUncertainMultiIterationRetries(t *testing.T) {
+	model := budgetModel(t)
+	model.Capabilities.Limits = ModelLimits{MaxContextWindowTokens: 1000, MaxOutputTokens: 100}
+	budget, _ := NewTokenBudget(100)
+	admission, err := budget.Admit(model, "messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget.Complete(admission, RequestRecord{Backend: "messages", UpstreamAttempted: true,
+		InputUsageKnown: true, OutputUsageKnown: true, InputTokens: 10, OutputTokens: 5,
+		UncertainRetries: 1, MultiIterationRisk: true})
+	if got := budget.Snapshot(); !got.Blocked || got.Reason == "" {
+		t.Fatalf("budget = %+v, want admission paused", got)
+	}
+}
+
 func TestBudgetFailsClosedWithoutReliableFallbackBounds(t *testing.T) {
 	tests := []struct {
 		name    string

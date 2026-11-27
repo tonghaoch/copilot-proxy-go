@@ -165,6 +165,10 @@ func (b *TokenBudget) Complete(admission *BudgetAdmission, rec RequestRecord) {
 		b.pause(admission.model.ID, "upstream backend differed from the admitted pricing")
 		return
 	}
+	if rec.UncertainRetries > 0 && rec.MultiIterationRisk {
+		b.pause(admission.model.ID, "uncertain retry of a multi-iteration request has no cost bound")
+		return
+	}
 	complete := rec.InputUsageKnown && (admission.backend == "embeddings" || rec.OutputUsageKnown)
 	if !rec.UpstreamRejected {
 		if rec.UsageAccountingError != "" {
