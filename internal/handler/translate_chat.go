@@ -89,6 +89,9 @@ func translateToOpenAIWithModels(req *AnthropicRequest, extraPrompt string, mode
 	} else if req.OutputConfig != nil && req.OutputConfig.Effort != "" {
 		ccReq.ReasoningEffort = anthropicEffortToResponses(req.OutputConfig.Effort)
 	}
+	if ccReq.ReasoningEffort != "" && req.Thinking != nil && req.Thinking.Type == "disabled" {
+		ccReq.ReasoningEffort = "none"
+	}
 
 	// Max tokens
 	maxTokens := req.MaxTokens

@@ -142,6 +142,25 @@ func TestResponsesReasoningEffortSurvivesBackendTranslation(t *testing.T) {
 	}
 }
 
+func TestChatTranslationKeepsDisabledThinkingOff(t *testing.T) {
+	req := &AnthropicRequest{
+		Model: "gpt-test", MaxTokens: 100,
+		Thinking:     &ThinkingConfig{Type: "disabled"},
+		OutputConfig: &OutputConfig{Effort: "high"},
+	}
+	chat, err := translateToOpenAI(req, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chat.ReasoningEffort != "none" {
+		t.Fatalf("chat effort = %q, want none", chat.ReasoningEffort)
+	}
+	req.OutputConfig = nil
+	if chat, err = translateToOpenAI(req, ""); err != nil || chat.ReasoningEffort != "" {
+		t.Fatalf("chat effort without a requested effort = %q, %v", chat.ReasoningEffort, err)
+	}
+}
+
 func TestResponsesNamespacedAndAdditionalToolsRoundTrip(t *testing.T) {
 	payload := map[string]any{
 		"tools": []any{
