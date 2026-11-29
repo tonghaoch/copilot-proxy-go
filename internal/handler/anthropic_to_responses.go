@@ -6,6 +6,21 @@ import (
 	"strings"
 )
 
+// redactedThinkingPrefix marks a reasoning item's encrypted_content as the
+// opaque data of a redacted_thinking block rather than a thinking signature,
+// so the block can be restored unchanged on the next turn. Clients must echo
+// encrypted_content verbatim, and no signature starts with this text.
+const redactedThinkingPrefix = "redacted_thinking:"
+
+// reasoningEncryptedContent is the encrypted_content for a thinking or
+// redacted_thinking block.
+func reasoningEncryptedContent(block ContentBlock) string {
+	if block.Type == "redacted_thinking" {
+		return redactedThinkingPrefix + block.Data
+	}
+	return block.Signature
+}
+
 // anthropicToResponsesResult converts a complete Anthropic message into the
 // Responses API result shape that Codex reads.
 func anthropicToResponsesResult(resp *AnthropicResponse, customTools responseTools) (*ResponsesResult, error) {
@@ -34,13 +49,13 @@ func anthropicToResponsesResult(resp *AnthropicResponse, customTools responseToo
 				Role:    "assistant",
 				Content: []OutputContent{{Type: "output_text", Text: block.Text, Annotations: []any{}}},
 			})
-		case "thinking":
+		case "thinking", "redacted_thinking":
 			result.Output = append(result.Output, ResponsesOutput{
 				Type:             "reasoning",
 				ID:               fmt.Sprintf("rs_%s_%d", resp.ID, len(result.Output)),
 				Status:           "completed",
 				Summary:          []SummaryItem{{Type: "summary_text", Text: block.Thinking}},
-				EncryptedContent: block.Signature,
+				EncryptedContent: reasoningEncryptedContent(block),
 			})
 		case "tool_use":
 			item, err := toolCallItem(block, customTools)
@@ -275,7 +290,7 @@ func (s *responsesStreamWriter) openBlock(block ContentBlock) error {
 			return s.delta(Delta{Type: "text_delta", Text: block.Text})
 		}
 		return nil
-	case "thinking":
+	case "thinking", "redacted_thinking":
 		s.itemID = fmt.Sprintf("rs_%s_%d", s.respID, s.outputIdx)
 		if err := s.send("response.output_item.added", map[string]any{
 			"output_index": s.outputIdx,
@@ -289,7 +304,7 @@ func (s *responsesStreamWriter) openBlock(block ContentBlock) error {
 		}); err != nil {
 			return err
 		}
-		s.signature = block.Signature
+		s.signature = reasoningEncryptedContent(block)
 		if block.Thinking != "" {
 			return s.delta(Delta{Type: "thinking_delta", Thinking: block.Thinking})
 		}
@@ -359,7 +374,7 @@ func (s *responsesStreamWriter) closeBlock() error {
 		}); err != nil {
 			return err
 		}
-	case "thinking":
+	case "thinking", "redacted_thinking":
 		item = ResponsesOutput{Type: "reasoning", ID: s.itemID, Status: "completed", EncryptedContent: s.signature,
 			Summary: []SummaryItem{{Type: "summary_text", Text: s.thinking.String()}}}
 		if err := s.send("response.reasoning_summary_text.done", map[string]any{

@@ -134,7 +134,7 @@ claude
 ./copilot-proxy-go start --codex
 ```
 
-This interactively selects a chat model and generates a Codex command, including the selected context window when reported by Copilot. Models without a native Responses endpoint are translated through the Messages or Chat Completions backend. Or set it manually (Bash/Zsh; replace the example model with one available to your account):
+This interactively selects a chat model and generates a Codex command, including the selected context window when reported by Copilot. Models without a native Responses endpoint are translated through the Messages or Chat Completions backend. Requests the translation cannot carry yet (`previous_response_id`, file inputs, images given by `file_id`, or a `json_schema`/`json_object` `text.format`) are rejected with HTTP 400 instead of being dropped. Or set it manually (Bash/Zsh; replace the example model with one available to your account):
 
 ```bash
 export CODEX_API_KEY=copilot-proxy

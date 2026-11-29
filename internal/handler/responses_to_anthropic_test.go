@@ -2,8 +2,13 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/tonghaoch/copilot-proxy-go/internal/api"
 )
 
 func TestResponsesToAnthropicRoundTripsToolHistory(t *testing.T) {
@@ -745,4 +750,127 @@ func TestAnthropicToResponsesResultUsesDistinctItemIDs(t *testing.T) {
 		}
 		seen[item.ID] = true
 	}
+}
+
+func TestResponsesRejectsUntranslatableContent(t *testing.T) {
+	for name, part := range map[string]map[string]any{
+		"file":          {"type": "input_file", "file_id": "file_1"},
+		"image file_id": {"type": "input_image", "file_id": "file_2"},
+		"audio":         {"type": "input_audio", "input_audio": map[string]any{"data": "AA==", "format": "wav"}},
+	} {
+		for where, item := range map[string]map[string]any{
+			"message":     {"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "Summarize the attachment"}, part}},
+			"tool output": {"type": "function_call_output", "call_id": "c", "output": []any{part}},
+		} {
+			_, _, err := responsesToAnthropic(map[string]any{"input": []any{item}}, "claude-test")
+			var httpErr *api.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusBadRequest {
+				t.Errorf("%s in %s: err = %v, want 400", name, where, err)
+			}
+		}
+	}
+
+	req, _, err := responsesToAnthropic(map[string]any{"input": []any{
+		map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "refusal", "refusal": "no"}}},
+	}}, "claude-test")
+	if err != nil || !strings.Contains(string(req.Messages[0].Content), `"text":"no"`) {
+		t.Fatalf("refusal history: err = %v, messages = %+v", err, req)
+	}
+}
+
+func TestResponsesRejectsStructuredTextFormat(t *testing.T) {
+	for _, kind := range []string{"json_schema", "json_object"} {
+		_, _, err := responsesToAnthropic(map[string]any{
+			"input": "hello",
+			"text":  map[string]any{"format": map[string]any{"type": kind, "name": "out", "strict": true, "schema": map[string]any{"type": "object"}}},
+		}, "claude-test")
+		var httpErr *api.HTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: err = %v, want 400", kind, err)
+		}
+	}
+	if _, _, err := responsesToAnthropic(map[string]any{
+		"input": "hello", "text": map[string]any{"format": map[string]any{"type": "text"}, "verbosity": "low"},
+	}, "claude-test"); err != nil {
+		t.Fatalf("plain text format rejected: %v", err)
+	}
+}
+
+// redacted_thinking data must come back unchanged and in place on the next
+// turn, or the replayed thinking history no longer matches what the model produced.
+func TestRedactedThinkingRoundTrips(t *testing.T) {
+	content := []ContentBlock{
+		{Type: "thinking", Thinking: "A", Signature: "sigA"},
+		{Type: "redacted_thinking", Data: "opaque=="},
+		{Type: "thinking", Thinking: "B", Signature: "sigB"},
+		{Type: "tool_use", ID: "call_1", Name: "shell", Input: json.RawMessage(`{"cmd":"ls"}`)},
+	}
+	want := `[{"type":"thinking","thinking":"A","signature":"sigA"},{"type":"redacted_thinking","data":"opaque=="},{"type":"thinking","thinking":"B","signature":"sigB"},{"type":"tool_use","id":"call_1","name":"shell","input":{"cmd":"ls"}}]`
+
+	replay := func(t *testing.T, output []ResponsesOutput) {
+		t.Helper()
+		wire, err := json.Marshal(output)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var items []any
+		if err := json.Unmarshal(wire, &items); err != nil {
+			t.Fatal(err)
+		}
+		input := append([]any{map[string]any{"type": "message", "role": "user", "content": "hi"}}, items...)
+		req, _, err := responsesToAnthropic(map[string]any{"input": input}, "claude-test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(req.Messages[1].Content); got != want {
+			t.Fatalf("replayed assistant turn = %s\nwant %s", got, want)
+		}
+	}
+
+	t.Run("non-streaming", func(t *testing.T) {
+		result, err := anthropicToResponsesResult(&AnthropicResponse{ID: "m", Content: content, StopReason: "tool_use"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replay(t, result.Output)
+	})
+
+	t.Run("streaming", func(t *testing.T) {
+		stream := newResponsesStreamWriter(func(string, any) error { return nil }, "claude-test", nil)
+		events := [][2]string{{"message_start", `{"message":{"id":"m","usage":{"input_tokens":1}}}`}}
+		for i, block := range content {
+			start := block
+			start.Thinking, start.Signature, start.Input = "", "", nil
+			raw, err := json.Marshal(map[string]any{"index": i, "content_block": start})
+			if err != nil {
+				t.Fatal(err)
+			}
+			events = append(events, [2]string{"content_block_start", string(raw)})
+			var delta any
+			switch block.Type {
+			case "thinking":
+				events = append(events, [2]string{"content_block_delta", fmt.Sprintf(`{"index":%d,"delta":{"type":"thinking_delta","thinking":%q}}`, i, block.Thinking)})
+				delta = map[string]any{"type": "signature_delta", "signature": block.Signature}
+			case "tool_use":
+				delta = map[string]any{"type": "input_json_delta", "partial_json": string(block.Input)}
+			}
+			if delta != nil {
+				raw, err := json.Marshal(map[string]any{"index": i, "delta": delta})
+				if err != nil {
+					t.Fatal(err)
+				}
+				events = append(events, [2]string{"content_block_delta", string(raw)})
+			}
+			events = append(events, [2]string{"content_block_stop", fmt.Sprintf(`{"index":%d}`, i)})
+		}
+		events = append(events,
+			[2]string{"message_delta", `{"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}`},
+			[2]string{"message_stop", `{}`})
+		for _, ev := range events {
+			if err := stream.Handle(ev[0], ev[1]); err != nil {
+				t.Fatalf("%s %s: %v", ev[0], ev[1], err)
+			}
+		}
+		replay(t, stream.output)
+	})
 }

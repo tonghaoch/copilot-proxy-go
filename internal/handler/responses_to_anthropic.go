@@ -13,6 +13,15 @@ import (
 // an Anthropic Messages request, so the Messages router can pick a backend for
 // any model. Tool mappings restore custom types and namespaces in the reply.
 func responsesToAnthropic(payload map[string]any, model string) (*AnthropicRequest, responseTools, error) {
+	// Structured output formats are not translated yet; dropping one would
+	// return unconstrained text as a successful response.
+	if text, ok := payload["text"].(map[string]any); ok {
+		if format, ok := text["format"].(map[string]any); ok {
+			if kind := rsStr(format["type"]); kind != "" && kind != "text" {
+				return nil, nil, api.InvalidRequest(fmt.Sprintf("text.format type %q is not supported by this model's translated backend", kind), nil)
+			}
+		}
+	}
 	req := &AnthropicRequest{
 		Model:     model,
 		Stream:    rsBool(payload["stream"]),
@@ -242,9 +251,13 @@ func (c *responsesConverter) add(role string, block ContentBlock) {
 func (c *responsesConverter) item(item map[string]any) error {
 	switch rsStr(item["type"]) {
 	case "", "message":
+		blocks, err := rsContentBlocks(item["content"])
+		if err != nil {
+			return err
+		}
 		role := rsStr(item["role"])
 		if role == "system" || role == "developer" {
-			for _, b := range rsContentBlocks(item["content"]) {
+			for _, b := range blocks {
 				if b.Type == "text" {
 					c.system = append(c.system, b.Text)
 				}
@@ -254,7 +267,7 @@ func (c *responsesConverter) item(item map[string]any) error {
 		if role != "assistant" {
 			role = "user"
 		}
-		for _, b := range rsContentBlocks(item["content"]) {
+		for _, b := range blocks {
 			c.add(role, b)
 		}
 	case "function_call":
@@ -288,6 +301,10 @@ func (c *responsesConverter) item(item map[string]any) error {
 		if sig == "" {
 			return nil
 		}
+		if data, ok := strings.CutPrefix(sig, redactedThinkingPrefix); ok {
+			c.add("assistant", ContentBlock{Type: "redacted_thinking", Data: data})
+			return nil
+		}
 		var parts []string
 		if summary, ok := item["summary"].([]any); ok {
 			for _, s := range summary {
@@ -315,35 +332,45 @@ func (c *responsesConverter) messages() ([]AnthropicMsg, error) {
 }
 
 // rsContentBlocks converts Responses message content (a string or a list of
-// typed parts) into Anthropic content blocks.
-func rsContentBlocks(content any) []ContentBlock {
+// typed parts) into Anthropic content blocks. Parts it cannot translate, such
+// as files or images given only by file_id, are rejected rather than dropped,
+// so the model never silently misses an attachment.
+func rsContentBlocks(content any) ([]ContentBlock, error) {
 	switch v := content.(type) {
 	case string:
 		if v == "" {
-			return nil
+			return nil, nil
 		}
-		return []ContentBlock{{Type: "text", Text: v}}
+		return []ContentBlock{{Type: "text", Text: v}}, nil
 	case []any:
 		var blocks []ContentBlock
 		for _, raw := range v {
 			part, ok := raw.(map[string]any)
 			if !ok {
-				continue
+				return nil, api.InvalidRequest("content parts must be objects", nil)
 			}
-			switch rsStr(part["type"]) {
+			switch kind := rsStr(part["type"]); kind {
 			case "", "input_text", "output_text", "text":
 				if text := rsStr(part["text"]); text != "" {
 					blocks = append(blocks, ContentBlock{Type: "text", Text: text})
 				}
-			case "input_image":
-				if src := rsImageSource(part["image_url"]); src != nil {
-					blocks = append(blocks, ContentBlock{Type: "image", Source: src})
+			case "refusal":
+				if text := rsStr(part["refusal"]); text != "" {
+					blocks = append(blocks, ContentBlock{Type: "text", Text: text})
 				}
+			case "input_image":
+				src := rsImageSource(part["image_url"])
+				if src == nil {
+					return nil, api.InvalidRequest("input_image requires an image_url on this model's translated backend; file_id is not supported", nil)
+				}
+				blocks = append(blocks, ContentBlock{Type: "image", Source: src})
+			default:
+				return nil, api.InvalidRequest(fmt.Sprintf("content part type %q is not supported by this model's translated backend", kind), nil)
 			}
 		}
-		return blocks
+		return blocks, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // rsImageSource reads an image_url given either as a string or as {"url": ...}.
@@ -371,22 +398,10 @@ func rsOutputContent(output any) (json.RawMessage, error) {
 	case string:
 		return json.Marshal(v)
 	case []any:
-		for _, raw := range v {
-			part, ok := raw.(map[string]any)
-			if !ok {
-				return nil, api.InvalidRequest("unsupported tool output content", nil)
-			}
-			switch rsStr(part["type"]) {
-			case "", "input_text", "output_text", "text":
-			case "input_image":
-				if rsImageSource(part["image_url"]) == nil {
-					return nil, api.InvalidRequest("tool output images require an image_url on translated backends", nil)
-				}
-			default:
-				return nil, api.InvalidRequest("unsupported tool output content", nil)
-			}
+		blocks, err := rsContentBlocks(v)
+		if err != nil {
+			return nil, err
 		}
-		blocks := rsContentBlocks(v)
 		if blocks == nil {
 			blocks = []ContentBlock{}
 		}
