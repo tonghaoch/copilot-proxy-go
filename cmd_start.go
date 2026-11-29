@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -182,8 +183,14 @@ func startCmd() *cobra.Command {
 			err = serveUntilShutdown(srv, listener, sigCh, cancelApp)
 			if budget != nil {
 				snapshot := budget.Snapshot()
-				slog.Info("final token budget", "estimated_spent_usd", snapshot.EstimatedSpentUSD,
-					"reserved_usd", snapshot.ReservedUSD, "in_flight", snapshot.InFlight)
+				attrs := []any{"estimated_spent_usd", snapshot.EstimatedSpentUSD,
+					"reserved_usd", snapshot.ReservedUSD, "in_flight", snapshot.InFlight}
+				if snapshot.InFlight > 0 {
+					slog.Warn("final token budget is INCOMPLETE: in-flight requests did not record their cost; "+
+						"do not restore these values with --budget-spent-usd without adding a reserve for them", attrs...)
+				} else {
+					slog.Info("final token budget", attrs...)
+				}
 			}
 			return err
 		},
@@ -206,7 +213,17 @@ func startCmd() *cobra.Command {
 	return cmd
 }
 
+// Graceful shutdown waits shutdownTimeout for in-flight requests, then cancels
+// the rest and waits shutdownCancelGrace for them to record their usage.
+var (
+	shutdownTimeout     = 30 * time.Second
+	shutdownCancelGrace = 5 * time.Second
+)
+
 func serveUntilShutdown(srv *http.Server, listener net.Listener, signals <-chan os.Signal, cancelApp context.CancelFunc) error {
+	requests, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	srv.BaseContext = func(net.Listener) context.Context { return requests }
 	done := make(chan error, 1)
 	stop := make(chan struct{})
 	defer close(stop)
@@ -214,10 +231,19 @@ func serveUntilShutdown(srv *http.Server, listener net.Listener, signals <-chan 
 		select {
 		case <-signals:
 			cancelApp()
-			slog.Info("shutting down (30s timeout for in-flight requests)...")
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			slog.Info("shutting down", "timeout", shutdownTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 			defer cancel()
 			err := srv.Shutdown(ctx)
+			if errors.Is(err, context.DeadlineExceeded) {
+				// Shutdown leaves running handlers alone; cancel them so they
+				// finish and record their usage before the final budget is read.
+				slog.Warn("shutdown timed out; cancelling remaining requests", "grace", shutdownCancelGrace)
+				cancelRequests()
+				graceCtx, cancelGrace := context.WithTimeout(context.Background(), shutdownCancelGrace)
+				err = srv.Shutdown(graceCtx)
+				cancelGrace()
+			}
 			logger.CloseAll()
 			done <- err
 		case <-stop:
