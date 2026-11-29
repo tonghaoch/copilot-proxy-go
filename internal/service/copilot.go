@@ -290,6 +290,11 @@ func (c *Client) doCopilotRequest(ctx context.Context, method, path string, body
 				slog.Error("upstream token refresh failed", "error", httpErr.Cause)
 				return nil, httpErr
 			}
+			// With no attempt left, the definite rejection is the result; the
+			// refreshed token still serves the next request.
+			if attempt+1 >= c.retry.MaxAttempts {
+				return nil, httpErr
+			}
 			continue
 		}
 		if resp.StatusCode == http.StatusRequestTimeout {
