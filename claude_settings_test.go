@@ -73,6 +73,13 @@ func TestSaveClaudeSettingsHandlesNullAndRejectsInvalidObjects(t *testing.T) {
 		{"invalid-json", `{broken`, false},
 		{"string-env", `{"env":"no"}`, false},
 		{"array-env", `{"env":[]}`, false},
+		{"bedrock-enabled", `{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}`, false},
+		{"vertex-enabled", `{"env":{"CLAUDE_CODE_USE_VERTEX":true}}`, false},
+		{"foundry-enabled", `{"env":{"CLAUDE_CODE_USE_FOUNDRY":" On "}}`, false},
+		{"mantle-enabled", `{"env":{"CLAUDE_CODE_USE_MANTLE":"yes"}}`, false},
+		{"anthropic-aws-enabled", `{"env":{"CLAUDE_CODE_USE_ANTHROPIC_AWS":1}}`, false},
+		{"anthropic-google-cloud-enabled", `{"env":{"CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD":"true"}}`, false},
+		{"provider-disabled", `{"env":{"CLAUDE_CODE_USE_BEDROCK":"0","CLAUDE_CODE_USE_VERTEX":false,"CLAUDE_CODE_USE_FOUNDRY":null}}`, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "settings.json")
@@ -94,6 +101,24 @@ func TestSaveClaudeSettingsHandlesNullAndRejectsInvalidObjects(t *testing.T) {
 				t.Fatalf("null env was not replaced: %s", data)
 			}
 		})
+	}
+}
+
+func TestClaudeCodeSettingsPathHonoursConfigDir(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	path, err := claudeCodeSettingsPath()
+	if err != nil || path != filepath.Join(dir, "settings.json") {
+		t.Fatalf("path = %q, err = %v", path, err)
+	}
+
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	path, err = claudeCodeSettingsPath()
+	if err != nil || path != filepath.Join(home, ".claude", "settings.json") {
+		t.Fatalf("default path = %q, err = %v", path, err)
 	}
 }
 

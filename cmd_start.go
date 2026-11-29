@@ -155,7 +155,7 @@ func startCmd() *cobra.Command {
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "enable verbose logging")
 	cmd.Flags().BoolVarP(&claudeCode, "claude-code", "c", false, "interactive model selection + env var generation for Claude Code")
 	cmd.Flags().BoolVar(&codex, "codex", false, "interactive model selection + command generation for Codex CLI")
-	cmd.Flags().BoolVar(&saveSettings, "save-settings", false, "save Claude Code environment in ~/.claude/settings.json (requires --claude-code)")
+	cmd.Flags().BoolVar(&saveSettings, "save-settings", false, "save Claude Code environment in settings.json under $CLAUDE_CONFIG_DIR or ~/.claude (requires --claude-code)")
 	cmd.Flags().BoolVar(&proxyEnv, "proxy-env", false, "enable HTTP proxy from environment variables")
 
 	return cmd

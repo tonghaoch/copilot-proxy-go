@@ -134,7 +134,7 @@ For persistent Claude Code setup, use:
 ./copilot-proxy-go start --claude-code --save-settings
 ```
 
-This writes the selected model and proxy environment variables to `~/.claude/settings.json`, preserving other settings and environment entries. An existing file is backed up to `settings.json.bak` (replaced on each save). When proxy API keys are configured, the first key is saved as `ANTHROPIC_AUTH_TOKEN`; protect both settings and backup files. Newly written files have owner-only permissions where supported, and the proxy must be running when Claude Code uses them.
+This writes the selected model and proxy environment variables to `settings.json` in `$CLAUDE_CONFIG_DIR` (or `~/.claude` when it is unset), preserving other settings and environment entries. An existing file is backed up to `settings.json.bak` (replaced on each save). When proxy API keys are configured, the first key is saved as `ANTHROPIC_AUTH_TOKEN`; protect both settings and backup files. Newly written files have owner-only permissions where supported, and the proxy must be running when Claude Code uses them. Setup stops without writing if the settings enable a provider switch (`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_USE_ANTHROPIC_AWS` or `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`), since Claude Code would then bypass the proxy; disable those first.
 
 ## Usage with Codex CLI
 

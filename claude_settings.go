@@ -7,20 +7,58 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/tonghaoch/copilot-proxy-go/internal/shell"
 )
 
+// claudeCodeProviderFlags switch Claude Code to a cloud provider, which then
+// ignores ANTHROPIC_BASE_URL and bypasses the proxy.
+// https://code.claude.com/docs/en/env-vars lists these provider switches.
+var claudeCodeProviderFlags = []string{
+	"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+	"CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+}
+
 func saveClaudeCodeSettings(vars []shell.EnvVar) (string, error) {
-	home, err := os.UserHomeDir()
+	path, err := claudeCodeSettingsPath()
 	if err != nil {
-		return "", fmt.Errorf("resolve home directory: %w", err)
+		return "", err
 	}
-	path := filepath.Join(home, ".claude", "settings.json")
 	if err := saveClaudeCodeSettingsAt(path, vars); err != nil {
 		return "", err
 	}
 	return path, nil
+}
+
+// claudeCodeSettingsPath returns the user settings file Claude Code reads:
+// $CLAUDE_CONFIG_DIR/settings.json when set, ~/.claude/settings.json otherwise.
+func claudeCodeSettingsPath() (string, error) {
+	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+		return filepath.Join(dir, "settings.json"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	return filepath.Join(home, ".claude", "settings.json"), nil
+}
+
+// enabledProviderFlags returns the provider flags env enables, using Claude
+// Code's truthy values.
+func enabledProviderFlags(env map[string]json.RawMessage) []string {
+	var enabled []string
+	for _, key := range claudeCodeProviderFlags {
+		var value any
+		if raw, ok := env[key]; !ok || json.Unmarshal(raw, &value) != nil || value == nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(fmt.Sprint(value))) {
+		case "1", "true", "yes", "on":
+			enabled = append(enabled, key)
+		}
+	}
+	return enabled
 }
 
 func saveClaudeCodeSettingsAt(path string, vars []shell.EnvVar) error {
@@ -76,6 +114,10 @@ func saveClaudeCodeSettingsAt(path string, vars []shell.EnvVar) error {
 		existing = nil
 	default:
 		return fmt.Errorf("read existing settings: %w", err)
+	}
+	if enabled := enabledProviderFlags(env); len(enabled) > 0 {
+		return fmt.Errorf("%s in %s makes Claude Code use another provider instead of the proxy; remove it or set it to 0, then run setup again",
+			strings.Join(enabled, ", "), path)
 	}
 
 	for _, v := range vars {
