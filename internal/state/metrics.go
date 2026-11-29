@@ -41,6 +41,14 @@ type RequestRecord struct {
 	MultiIterationRisk     bool                  `json:"-"`
 	RequireIterations      bool                  `json:"-"`
 	UsageAccountingError   string                `json:"-"`
+	// Direct Anthropic responses report the speed and inference geo that ran,
+	// which can differ from the request and decide the price.
+	ServedSpeed        string `json:"-"`
+	ServedInferenceGeo string `json:"-"`
+	// OutputStarted records that a native stream opened a content block.
+	OutputStarted bool `json:"-"`
+	// UnbilledRefusal marks a refusal Anthropic does not charge for.
+	UnbilledRefusal bool `json:"-"`
 }
 
 // TokenUsageIteration holds a single Anthropic sampling or compaction charge.

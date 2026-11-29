@@ -31,6 +31,19 @@ type BudgetAdmission struct {
 	model    Model
 	backend  string
 	finished bool
+
+	// anthropicBase is the unpriced model of a direct Anthropic request, kept
+	// with its requested speed and inference geo so Complete can reprice it.
+	anthropicBase       *Model
+	speed, inferenceGeo string
+}
+
+// RepriceAnthropic lets Complete price a direct Anthropic request with the
+// speed and inference geo its response reports instead of the requested ones.
+// Call it before the admission is completed.
+func (a *BudgetAdmission) RepriceAnthropic(base *Model, speed, inferenceGeo string) {
+	model := cloneModel(*base)
+	a.anthropicBase, a.speed, a.inferenceGeo = &model, speed, inferenceGeo
 }
 
 type BudgetSnapshot struct {
@@ -158,6 +171,10 @@ func (b *TokenBudget) Complete(admission *BudgetAdmission, rec RequestRecord) {
 	}
 	admission.finished = true
 	b.inFlight--
+	if rec.UnbilledRefusal {
+		// Not charged, like a rejection; uncertain earlier attempts still are.
+		rec.UpstreamRejected = true
+	}
 	if !rec.UpstreamAttempted || (rec.UpstreamRejected && rec.UncertainRetries == 0) {
 		return
 	}
@@ -170,6 +187,25 @@ func (b *TokenBudget) Complete(admission *BudgetAdmission, rec RequestRecord) {
 		return
 	}
 	complete := rec.InputUsageKnown && (admission.backend == "embeddings" || rec.OutputUsageKnown)
+	if admission.anthropicBase != nil {
+		speed, geo := admission.speed, admission.inferenceGeo
+		if rec.ServedSpeed != "" {
+			speed = rec.ServedSpeed
+		}
+		if rec.ServedInferenceGeo != "" {
+			geo = rec.ServedInferenceGeo
+		} else if geo == "" && !complete {
+			// A workspace default may route an unspecified geo to US-only
+			// inference; bound unreported usage at that higher price.
+			geo = "us"
+		}
+		priced, err := AnthropicBudgetModel(admission.anthropicBase, speed, geo)
+		if err != nil {
+			b.pause(admission.model.ID, err.Error())
+			return
+		}
+		admission.model = *priced
+	}
 	if !rec.UpstreamRejected {
 		if rec.UsageAccountingError != "" {
 			b.pause(admission.model.ID, rec.UsageAccountingError)

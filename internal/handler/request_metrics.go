@@ -83,7 +83,11 @@ func (h *Handler) admitAnthropicBudget(w http.ResponseWriter, tracked *trackedRe
 		})
 		return false
 	}
-	return h.admitBudget(w, tracked, priced, "anthropic")
+	if !h.admitBudget(w, tracked, priced, "anthropic") {
+		return false
+	}
+	tracked.admission.RepriceAnthropic(model, speed, inferenceGeo)
+	return true
 }
 
 func markUpstreamFailure(rec *state.RequestRecord, err error) {
