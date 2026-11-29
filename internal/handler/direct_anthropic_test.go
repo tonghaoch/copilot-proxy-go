@@ -599,3 +599,112 @@ func TestDirectAnthropicFallsBackToCopilot(t *testing.T) {
 		}
 	}
 }
+
+// directBudgetRun sends one direct Anthropic request whose upstream reply is
+// built from the final usage fields and returns the charged USD and record.
+func directBudgetRun(t *testing.T, model, options, stopReason, stopDetails, usage string, stream, output bool) (float64, state.RequestRecord) {
+	t.Helper()
+	content := `[]`
+	if output {
+		content = `[{"type":"text","text":"partial"}]`
+	}
+	response := `{"id":"m","type":"message","role":"assistant","content":` + content + `,"stop_reason":"` + stopReason + `","stop_details":` + stopDetails + `,"usage":{` + usage + `}}`
+	if stream {
+		response = "event: message_start\n" +
+			`data: {"type":"message_start","message":{"id":"m","usage":{"input_tokens":1,"output_tokens":0}}}` + "\n\n"
+		if output {
+			response += "event: content_block_start\n" +
+				`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+				"event: content_block_delta\n" +
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}` + "\n\n" +
+				"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":0}` + "\n\n"
+		}
+		response += "event: message_delta\n" +
+			`data: {"type":"message_delta","delta":{"stop_reason":"` + stopReason + `","stop_details":` + stopDetails + `},"usage":{` + usage + `}}` + "\n\n" +
+			"event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n"
+	}
+	direct := &directTestClient{models: []state.Model{directTestModel(model)}, response: response}
+	budget, err := state.NewTokenBudget(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := &cacheTestMetrics{}
+	h := directTestHandler(direct, &cacheTestCopilot{}, budget, metrics)
+	w := httptest.NewRecorder()
+	h.Messages(w, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(fmt.Sprintf(
+		`{"model":%q,"stream":%v,"max_tokens":20000%s,"messages":[{"role":"user","content":"hi"}]}`, model, stream, options))))
+	snapshot := budget.Snapshot()
+	if w.Code != http.StatusOK || snapshot.Blocked {
+		t.Fatalf("status=%d budget=%+v body=%s", w.Code, snapshot, w.Body)
+	}
+	return snapshot.EstimatedSpentUSD, metrics.record
+}
+
+// The price follows the speed and inference geo the response reports, which
+// can differ from the request.
+func TestDirectBudgetUsesServedSpeedAndInferenceGeo(t *testing.T) {
+	for _, tt := range []struct {
+		name, model, options, usage string
+		want                        float64
+	}{
+		{"workspace default us", "claude-opus-5-5", ``, `"input_tokens":100000,"output_tokens":10000,"inference_geo":"us"`, 0.66},
+		{"fast request served standard", "claude-opus-4-6", `,"speed":"fast"`, `"input_tokens":100000,"output_tokens":10000,"speed":"standard"`, 0.75},
+		{"us request served global", "claude-opus-5-5", `,"inference_geo":"us"`, `"input_tokens":100000,"output_tokens":10000,"inference_geo":"global"`, 0.60},
+		{"unreported keeps request", "claude-opus-5-5", `,"speed":"fast"`, `"input_tokens":100000,"output_tokens":10000`, 1.20},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tt.name, stream), func(t *testing.T) {
+				got, _ := directBudgetRun(t, tt.model, tt.options, "end_turn", `null`, tt.usage, stream, true)
+				if math.Abs(got-tt.want) > 0.000000002 {
+					t.Fatalf("budget = %v, want %v", got, tt.want)
+				}
+			})
+		}
+	}
+}
+
+// Anthropic does not bill a refusal before any output unless its category is
+// billed; refusals after output and billed categories are still charged.
+func TestDirectBudgetSkipsUnbilledRefusals(t *testing.T) {
+	const usage = `"input_tokens":100000,"output_tokens":0`
+	for _, tt := range []struct {
+		name, details string
+		output        bool
+		want          float64
+	}{
+		{"null category", `{"type":"refusal","category":null,"explanation":null}`, false, 0},
+		{"cyber", `{"type":"refusal","category":"cyber"}`, false, 0},
+		{"general harms", `{"type":"refusal","category":"general_harms"}`, false, 0},
+		{"billed bio", `{"type":"refusal","category":"bio"}`, false, 0.4},
+		{"unknown category", `{"type":"refusal","category":"new_category"}`, false, 0.4},
+		{"missing details", `null`, false, 0.4},
+		{"after output", `{"type":"refusal","category":null}`, true, 0.4},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tt.name, stream), func(t *testing.T) {
+				got, rec := directBudgetRun(t, "claude-opus-5-5", ``, "refusal", tt.details, usage, stream, tt.output)
+				if math.Abs(got-tt.want) > 0.000000002 || rec.InputTokens != 100000 {
+					t.Fatalf("budget = %v, want %v; record input tokens = %d", got, tt.want, rec.InputTokens)
+				}
+			})
+		}
+	}
+}
+
+// Without a reported geo, unreported usage is bounded at the US-only price a
+// workspace default might apply.
+func TestDirectBudgetBoundsUnreportedGeoAtUSPrice(t *testing.T) {
+	direct := &directTestClient{models: []state.Model{directTestModel("claude-opus-5-5")}, response: "event: message_start\n" +
+		`data: {"type":"message_start","message":{"id":"m","usage":{"input_tokens":1000,"output_tokens":0}}}` + "\n\n"}
+	budget, err := state.NewTokenBudget(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := directTestHandler(direct, &cacheTestCopilot{}, budget, &cacheTestMetrics{})
+	h.Messages(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"claude-opus-5-5","stream":true,"max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`)))
+	// 1,000 input at $4/M plus the 128,000-token output limit at $20/M, times 1.1.
+	if got, want := budget.Snapshot().ReservedUSD, (0.004+2.56)*1.1; math.Abs(got-want) > 0.000000002 {
+		t.Fatalf("reserve = %v, want %v", got, want)
+	}
+}

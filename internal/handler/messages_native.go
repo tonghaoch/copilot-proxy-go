@@ -160,9 +160,10 @@ func (h *Handler) forwardNativeMessagesResponse(w http.ResponseWriter, resp *htt
 
 		// Parse usage from the buffered copy
 		var anthResp struct {
-			Usage      *nativeTokenUsage `json:"usage"`
-			StopReason string            `json:"stop_reason"`
-			Content    []struct {
+			Usage       *nativeTokenUsage `json:"usage"`
+			StopReason  string            `json:"stop_reason"`
+			StopDetails *refusalDetails   `json:"stop_details"`
+			Content     []struct {
 				Type string `json:"type"`
 			} `json:"content"`
 		}
@@ -178,7 +179,26 @@ func (h *Handler) forwardNativeMessagesResponse(w http.ResponseWriter, resp *htt
 				}
 			}
 			captureNativeUsage(rec, anthResp.Usage, true)
+			markUnbilledRefusal(rec, anthResp.StopReason, anthResp.StopDetails, len(anthResp.Content) > 0)
 		}
+	}
+}
+
+type refusalDetails struct {
+	Category *string `json:"category"`
+}
+
+// markUnbilledRefusal flags a direct Anthropic refusal that arrived before any
+// output in a category Anthropic does not bill; its tokens stay in the stats.
+// Categories not known to be free, and refusals after output, stay billed.
+// https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback#how-refusals-are-billed
+func markUnbilledRefusal(rec *state.RequestRecord, stopReason string, details *refusalDetails, outputStarted bool) {
+	if rec.Backend != "anthropic" || stopReason != "refusal" || details == nil || outputStarted ||
+		!rec.OutputUsageKnown || rec.OutputTokens != 0 {
+		return
+	}
+	if details.Category == nil || *details.Category == "cyber" || *details.Category == "general_harms" {
+		rec.UnbilledRefusal = true
 	}
 }
 
@@ -214,7 +234,9 @@ type nativeTokenUsage struct {
 		Ephemeral5m *int `json:"ephemeral_5m_input_tokens"`
 		Ephemeral1h *int `json:"ephemeral_1h_input_tokens"`
 	} `json:"cache_creation"`
-	Iterations []json.RawMessage `json:"iterations"`
+	Iterations   []json.RawMessage `json:"iterations"`
+	Speed        string            `json:"speed"`
+	InferenceGeo string            `json:"inference_geo"`
 }
 
 func validNativeCacheWrites(usage *nativeTokenUsage) bool {
@@ -250,6 +272,12 @@ func captureNativeUsage(rec *state.RequestRecord, usage *nativeTokenUsage, final
 		return
 	}
 	invalidCacheWrites := !validNativeCacheWrites(usage)
+	if usage.Speed != "" {
+		rec.ServedSpeed = usage.Speed
+	}
+	if usage.InferenceGeo != "" {
+		rec.ServedInferenceGeo = usage.InferenceGeo
+	}
 	if usage.InputTokens != nil {
 		rec.InputTokens = int64(*usage.InputTokens)
 		rec.InputUsageKnown = true
@@ -372,12 +400,18 @@ func captureNativeTokens(eventType, data string, rec *state.RequestRecord) {
 		}
 	case "message_delta":
 		var evt struct {
+			Delta struct {
+				StopReason  string          `json:"stop_reason"`
+				StopDetails *refusalDetails `json:"stop_details"`
+			} `json:"delta"`
 			Usage *nativeTokenUsage `json:"usage"`
 		}
 		if json.Unmarshal([]byte(data), &evt) == nil {
 			captureNativeUsage(rec, evt.Usage, true)
+			markUnbilledRefusal(rec, evt.Delta.StopReason, evt.Delta.StopDetails, rec.OutputStarted)
 		}
 	case "content_block_start":
+		rec.OutputStarted = true
 		if rec.Backend == "anthropic" || rec.Backend == "messages" {
 			var evt struct {
 				ContentBlock struct {
