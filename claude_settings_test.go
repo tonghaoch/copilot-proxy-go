@@ -15,7 +15,7 @@ import (
 func TestSaveClaudeSettingsCreatesAndMerges(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".claude", "settings.json")
-	vars := claudeCodeEnv(4141, "primary", "small", "configured-key")
+	vars := claudeCodeEnv(4141, "primary[1m]", "small", "opus[1m]", "fable", "configured-key")
 	if err := saveClaudeCodeSettingsAt(path, vars); err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,9 @@ func TestSaveClaudeSettingsCreatesAndMerges(t *testing.T) {
 	}
 	if string(result.Permissions) == "" || string(result.Hooks) == "" ||
 		string(result.Env["CUSTOM"]) != `"keep"` || string(result.Env["NUMBER"]) != `12` ||
-		string(result.Env["NULL"]) != `null` || string(result.Env["ANTHROPIC_MODEL"]) != `"primary"` ||
+		string(result.Env["NULL"]) != `null` || string(result.Env["ANTHROPIC_MODEL"]) != `"primary[1m]"` ||
+		string(result.Env["ANTHROPIC_DEFAULT_OPUS_MODEL"]) != `"opus[1m]"` ||
+		string(result.Env["ANTHROPIC_DEFAULT_FABLE_MODEL"]) != `"fable"` ||
 		string(result.Env["ANTHROPIC_AUTH_TOKEN"]) != `"configured-key"` {
 		t.Fatalf("merged settings = %s", data)
 	}
