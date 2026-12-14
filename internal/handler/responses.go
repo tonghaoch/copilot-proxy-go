@@ -9,6 +9,7 @@ import (
 
 	"github.com/tonghaoch/copilot-proxy-go/internal/api"
 	"github.com/tonghaoch/copilot-proxy-go/internal/logger"
+	"github.com/tonghaoch/copilot-proxy-go/internal/service"
 )
 
 // Responses handles POST /responses and /v1/responses — OpenAI Responses API passthrough.
@@ -87,6 +88,11 @@ func (h *Handler) Responses(w http.ResponseWriter, r *http.Request) {
 		"initiator", initiatorStr(isAgent), "vision", vision)
 
 	body, err = json.Marshal(payload)
+	if err != nil {
+		api.ForwardError(w, err)
+		return
+	}
+	body, err = service.PrepareResponsesBody(r.Context(), body)
 	if err != nil {
 		api.ForwardError(w, err)
 		return

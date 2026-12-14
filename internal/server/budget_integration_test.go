@@ -21,6 +21,8 @@ type budgetCopilot struct {
 	calls              int
 	missingUsage       bool
 	missingStreamUsage bool
+	messagesResp       string
+	chatStreamEvents   []string
 	err                error
 	chatBody           []byte
 }
@@ -39,6 +41,9 @@ func (c *budgetCopilot) ProxyMessages(_ context.Context, body []byte, _ string, 
 		Stream bool `json:"stream"`
 	}
 	json.Unmarshal(body, &req)
+	if c.messagesResp != "" {
+		return budgetResponse(c.messagesResp), nil
+	}
 	if c.missingUsage {
 		return budgetResponse(`{"id":"m","type":"message","role":"assistant","content":[],"stop_reason":"end_turn"}`), nil
 	}
@@ -63,6 +68,9 @@ func (c *budgetCopilot) ProxyChatCompletionEx(_ context.Context, body []byte, _,
 	}
 	json.Unmarshal(body, &req)
 	if req.Stream {
+		if len(c.chatStreamEvents) > 0 {
+			return budgetResponse(strings.Join(c.chatStreamEvents, "\n") + "\n"), nil
+		}
 		events := []string{
 			`data: {"id":"c","model":"test-model","choices":[{"index":0,"delta":{"content":"ok"}}]}`, "",
 			`data: {"id":"c","model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, "",
@@ -301,5 +309,97 @@ func TestBudgetDistinguishesRejectedAndUncertainUpstreamRequests(t *testing.T) {
 		if second.Code != tt.nextStatus || upstream.calls != tt.calls {
 			t.Errorf("upstream %d: second=%d calls=%d", tt.status, second.Code, upstream.calls)
 		}
+	}
+}
+
+func TestBudgetAccountsAnthropicCompactionIterations(t *testing.T) {
+	var model state.Model
+	err := json.Unmarshal([]byte(`{"id":"test-model","supported_endpoints":["/v1/messages"],"billing":{"token_prices":{"batch_size":1000000,
+		"default":{"max_prompt_tokens":200000,"input_price":300,"output_price":1500,"cache_read_price":30,"cache_write_price":375,"cache_write_1h_price":600},
+		"long_context":{"max_prompt_tokens":1000000,"input_price":600,"output_price":2250,"cache_read_price":60,"cache_write_price":750,"cache_write_1h_price":1200}}}}`), &model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each iteration is <= 200,000 input tokens so both price at default tier:
+	// (180,000 * 300 + 3,500 * 1500) + (23,000 * 300 + 1,000 * 1500) = 67,650,000 credits / 1e6 * $0.01 = $0.6765.
+	const wantUSD = 0.6765
+	tests := []struct {
+		name string
+		body string
+		resp string
+	}{
+		{
+			name: "non-streaming",
+			body: `{"model":"test-model","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}`,
+			resp: `{"id":"m","type":"message","role":"assistant","model":"test-model","content":[{"type":"compaction","content":"summary"},{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":23000,"output_tokens":1000,"iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500},{"type":"message","input_tokens":23000,"output_tokens":1000}]}}`,
+		},
+		{
+			name: "streaming",
+			body: `{"model":"test-model","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hello"}]}`,
+			resp: strings.Join([]string{
+				`event: message_start`,
+				`data: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"test-model","content":[],"usage":{"input_tokens":23000,"output_tokens":0}}}`,
+				``,
+				`event: message_delta`,
+				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":23000,"output_tokens":1000,"iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500},{"type":"message","input_tokens":23000,"output_tokens":1000}]}}`,
+				``,
+				`event: message_stop`,
+				`data: {"type":"message_stop"}`,
+				``,
+			}, "\n") + "\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream := &budgetCopilot{messagesResp: tt.resp}
+			models := &state.State{}
+			models.SetModels([]state.Model{model})
+			budget, err := state.NewTokenBudget(100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := handler.New(handler.Dependencies{State: models, Metrics: &contractMetrics{}, Copilot: upstream, Budget: budget})
+			srv := server.NewWithHandler(server.Options{}, h)
+			res := serveBudgetRequest(srv, http.MethodPost, "/v1/messages", tt.body)
+			if res.Code != http.StatusOK {
+				t.Fatalf("status = %d body = %s", res.Code, res.Body.String())
+			}
+			got := budget.Snapshot()
+			if got.Blocked || math.Abs(got.ReportedUsageUSD-wantUSD) > 1e-9 || got.ReservedUSD != 0 {
+				t.Fatalf("budget = %+v, want reported %.4f", got, wantUSD)
+			}
+		})
+	}
+}
+
+func TestBudgetPreservesMiddleChunkPromptTokensInMessagesChatStream(t *testing.T) {
+	upstream := &budgetCopilot{
+		chatStreamEvents: []string{
+			`data: {"id":"c","model":"test-model","choices":[{"index":0,"delta":{"content":"hi"}}]}`, ``,
+			`data: {"id":"c","model":"test-model","choices":[{"index":0,"delta":{"content":"!"}}],"usage":{"prompt_tokens":100}}`, ``,
+			`data: {"id":"c","model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, ``,
+			`data: [DONE]`, ``,
+		},
+	}
+	model := pricedBudgetModel(t, []string{"/chat/completions"})
+	model.Capabilities.Limits = state.ModelLimits{MaxContextWindowTokens: 1000, MaxOutputTokens: 100}
+	models := &state.State{}
+	models.SetModels([]state.Model{model})
+	budget, err := state.NewTokenBudget(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := handler.New(handler.Dependencies{State: models, Metrics: &contractMetrics{}, Copilot: upstream, Budget: budget})
+	srv := server.NewWithHandler(server.Options{}, h)
+	res := serveBudgetRequest(srv, http.MethodPost, "/v1/messages",
+		`{"model":"test-model","max_tokens":20,"stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", res.Code, res.Body.String())
+	}
+	// Reported 100 input (at cache_write_price=125 since cache write usage unknown) + estimated 100 output (at 200):
+	// (100*125 + 100*200) / 1000 * $0.01 = $0.325.
+	got := budget.Snapshot()
+	if got.Blocked || got.ConservativeEstimates != 1 || math.Abs(got.ReservedUSD-0.325) > 1e-9 || got.ReportedUsageUSD != 0 {
+		t.Fatalf("budget = %+v, want reserved 0.325", got)
 	}
 }

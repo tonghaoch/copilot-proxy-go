@@ -335,3 +335,88 @@ func TestBudgetPricesReportedAndUnknownOpenAICacheWrites(t *testing.T) {
 		t.Fatalf("reported cost=%d nanos, unknown cost=%d nanos", reported, unknown)
 	}
 }
+
+func TestBudgetPricesUsageIterationsIndividually(t *testing.T) {
+	model := budgetModel(t)
+	budget, err := NewTokenBudget(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission, err := budget.Admit(model, "messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Iteration 1: 120 input (> 100 -> long_context: 200 in, 400 out) + 10 output = (24000+4000)/1000 * $0.01 = $0.28.
+	// Iteration 2: 30 input (<= 100 -> default: 100 in, 200 out) + 5 output = (3000+1000)/1000 * $0.01 = $0.04.
+	budget.Complete(admission, RequestRecord{
+		Backend: "messages", UpstreamAttempted: true, InputUsageKnown: true, OutputUsageKnown: true,
+		InputTokens: 150, OutputTokens: 15,
+		UsageIterations: []TokenUsageIteration{
+			{Type: "compaction", InputTokens: 120, OutputTokens: 10, InputUsageKnown: true, OutputUsageKnown: true},
+			{Type: "message", InputTokens: 30, OutputTokens: 5, InputUsageKnown: true, OutputUsageKnown: true},
+		},
+	})
+	got := budget.Snapshot()
+	if got.Blocked || math.Abs(got.ReportedUsageUSD-0.32) > 1e-9 || got.ReservedUSD != 0 {
+		t.Fatalf("iteration budget = %+v, want reported 0.32", got)
+	}
+
+	// Incomplete iteration usage must pause rather than undercharging.
+	budget, _ = NewTokenBudget(100)
+	admission, err = budget.Admit(model, "messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget.Complete(admission, RequestRecord{
+		Backend: "messages", UpstreamAttempted: true, InputUsageKnown: true, OutputUsageKnown: false,
+		UsageIterations: []TokenUsageIteration{
+			{Type: "compaction", InputTokens: 80, InputUsageKnown: true},
+		},
+	})
+	if got := budget.Snapshot(); !got.Blocked || !got.AccountingPaused {
+		t.Fatalf("incomplete iteration did not pause budget: %+v", got)
+	}
+}
+
+func TestBudgetRecordsKnownChargeWhenUncertainRetryPauses(t *testing.T) {
+	model := budgetModel(t)
+	for _, tt := range []struct {
+		name    string
+		backend string
+		record  RequestRecord
+		wantUSD float64
+	}{
+		{
+			name:    "embeddings retry succeeded",
+			backend: "embeddings",
+			record: RequestRecord{
+				Backend: "embeddings", UpstreamAttempted: true, InputUsageKnown: true, OutputUsageKnown: true,
+				InputTokens: 10, UncertainRetries: 1,
+			},
+			wantUSD: 0.01,
+		},
+		{
+			name:    "messages retry without fallback limits",
+			backend: "messages",
+			record: RequestRecord{
+				Backend: "messages", UpstreamAttempted: true, InputUsageKnown: true, OutputUsageKnown: true,
+				InputTokens: 10, OutputTokens: 5, UncertainRetries: 1,
+			},
+			wantUSD: 0.02,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			budget, _ := NewTokenBudget(100)
+			admission, err := budget.Admit(model, tt.backend)
+			if err != nil {
+				t.Fatal(err)
+			}
+			budget.Complete(admission, tt.record)
+			got := budget.Snapshot()
+			if !got.Blocked || !got.AccountingPaused || math.Abs(got.ReportedUsageUSD-tt.wantUSD) > 1e-9 ||
+				math.Abs(got.EstimatedSpentUSD-tt.wantUSD) > 1e-9 || got.ReservedUSD != 0 {
+				t.Fatalf("budget = %+v, want paused with reported %.2f", got, tt.wantUSD)
+			}
+		})
+	}
+}

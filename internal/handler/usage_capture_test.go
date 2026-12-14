@@ -28,3 +28,11 @@ func TestCaptureChatUsage(t *testing.T) {
 		t.Fatalf("unexpected usage: %+v", rec)
 	}
 }
+
+func TestCaptureNativeUsageCompactionIterations(t *testing.T) {
+	rec := &state.RequestRecord{Backend: "messages"}
+	captureNativeTokens("message_delta", `{"type":"message_delta","usage":{"input_tokens":0,"output_tokens":0,"iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500}]}}`, rec)
+	if rec.InputTokens != 180000 || rec.OutputTokens != 3500 || !rec.InputUsageKnown || !rec.OutputUsageKnown || len(rec.UsageIterations) != 1 {
+		t.Fatalf("unexpected compaction-only usage: %+v", rec)
+	}
+}

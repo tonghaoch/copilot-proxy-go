@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 
@@ -190,6 +191,7 @@ type nativeTokenUsage struct {
 		Ephemeral5m *int `json:"ephemeral_5m_input_tokens"`
 		Ephemeral1h *int `json:"ephemeral_1h_input_tokens"`
 	} `json:"cache_creation"`
+	Iterations []json.RawMessage `json:"iterations"`
 }
 
 func captureNativeUsage(rec *state.RequestRecord, usage *nativeTokenUsage, final bool) {
@@ -214,6 +216,7 @@ func captureNativeUsage(rec *state.RequestRecord, usage *nativeTokenUsage, final
 	if usage.CacheCreationInputTokens != nil {
 		if rec.CacheCreationTokens != int64(*usage.CacheCreationInputTokens) {
 			rec.CacheWriteDetailsKnown = false
+			rec.CacheWrite5mTokens, rec.CacheWrite1hTokens = 0, 0
 		}
 		rec.CacheCreationTokens = int64(*usage.CacheCreationInputTokens)
 	}
@@ -222,6 +225,72 @@ func captureNativeUsage(rec *state.RequestRecord, usage *nativeTokenUsage, final
 		rec.CacheWrite1hTokens = int64(*usage.CacheCreation.Ephemeral1h)
 		rec.CacheWriteDetailsKnown = true
 	}
+	if final {
+		if len(usage.Iterations) > 0 {
+			captureAnthropicIterations(rec, usage.Iterations)
+		} else if len(rec.UsageIterations) > 0 {
+			rec.UsageAccountingError = "final Anthropic usage omitted earlier iteration details"
+		}
+	}
+}
+
+func captureAnthropicIterations(rec *state.RequestRecord, raw []json.RawMessage) {
+	iterations := make([]state.TokenUsageIteration, 0, len(raw))
+	var total state.TokenUsageIteration
+	allInput, allOutput, allDetails := true, true, true
+	add := func(dst *int64, value int64) bool {
+		if value < 0 || value > math.MaxInt64-*dst {
+			return false
+		}
+		*dst += value
+		return true
+	}
+	for _, entry := range raw {
+		var kind struct {
+			Type string `json:"type"`
+		}
+		var usage nativeTokenUsage
+		if json.Unmarshal(entry, &kind) != nil || json.Unmarshal(entry, &usage) != nil {
+			rec.UsageAccountingError = "invalid Anthropic usage iteration"
+			return
+		}
+		part := state.TokenUsageIteration{Type: kind.Type}
+		if usage.InputTokens != nil {
+			part.InputTokens, part.InputUsageKnown = int64(*usage.InputTokens), true
+		}
+		if usage.OutputTokens != nil {
+			part.OutputTokens, part.OutputUsageKnown = int64(*usage.OutputTokens), true
+		}
+		if usage.CacheReadInputTokens != nil {
+			part.CachedTokens = int64(*usage.CacheReadInputTokens)
+		}
+		if usage.CacheCreationInputTokens != nil {
+			part.CacheCreationTokens = int64(*usage.CacheCreationInputTokens)
+		}
+		if usage.CacheCreation != nil && usage.CacheCreation.Ephemeral5m != nil && usage.CacheCreation.Ephemeral1h != nil {
+			part.CacheWrite5mTokens = int64(*usage.CacheCreation.Ephemeral5m)
+			part.CacheWrite1hTokens = int64(*usage.CacheCreation.Ephemeral1h)
+			part.CacheWriteDetailsKnown = true
+		} else if part.CacheCreationTokens > 0 {
+			allDetails = false
+		}
+		if !add(&total.InputTokens, part.InputTokens) || !add(&total.OutputTokens, part.OutputTokens) ||
+			!add(&total.CachedTokens, part.CachedTokens) || !add(&total.CacheCreationTokens, part.CacheCreationTokens) ||
+			!add(&total.CacheWrite5mTokens, part.CacheWrite5mTokens) || !add(&total.CacheWrite1hTokens, part.CacheWrite1hTokens) {
+			rec.UsageAccountingError = "invalid or overflowing Anthropic iteration token usage"
+			return
+		}
+		allInput = allInput && part.InputUsageKnown
+		allOutput = allOutput && part.OutputUsageKnown
+		iterations = append(iterations, part)
+	}
+	rec.UsageIterations = iterations
+	rec.UsageAccountingError = ""
+	rec.InputTokens, rec.OutputTokens = total.InputTokens, total.OutputTokens
+	rec.CachedTokens, rec.CacheCreationTokens = total.CachedTokens, total.CacheCreationTokens
+	rec.CacheWrite5mTokens, rec.CacheWrite1hTokens = total.CacheWrite5mTokens, total.CacheWrite1hTokens
+	rec.CacheWriteDetailsKnown = allDetails
+	rec.InputUsageKnown, rec.OutputUsageKnown = allInput, allOutput
 }
 
 // captureNativeTokens extracts token counts from native Anthropic SSE events

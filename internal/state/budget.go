@@ -159,10 +159,22 @@ func (b *TokenBudget) Complete(admission *BudgetAdmission, rec RequestRecord) {
 		return
 	}
 	complete := rec.InputUsageKnown && (admission.backend == "embeddings" || rec.OutputUsageKnown)
+	if !rec.UpstreamRejected {
+		if rec.UsageAccountingError != "" {
+			b.pause(admission.model.ID, rec.UsageAccountingError)
+			return
+		}
+		if !complete && len(rec.UsageIterations) > 0 {
+			b.pause(admission.model.ID, "multi-iteration request did not report complete usage")
+			return
+		}
+	}
 	var cost, reserve int64
 	var err error
 	if !rec.UpstreamRejected {
-		if complete {
+		if complete && len(rec.UsageIterations) > 0 {
+			cost, err = estimateIterationTokenCost(admission.model.Billing, admission.backend, rec.UsageIterations)
+		} else if complete {
 			cost, err = estimateTokenCost(admission.model.Billing, rec)
 		} else {
 			cost, err = estimateIncompleteTokenCost(admission.model, rec)
@@ -173,33 +185,38 @@ func (b *TokenBudget) Complete(admission *BudgetAdmission, rec RequestRecord) {
 			return
 		}
 	}
+	var retryReserve int64
+	var retryPause string
 	if rec.UncertainRetries > 0 {
 		bound, err := estimateIncompleteTokenCost(admission.model, RequestRecord{Backend: admission.backend})
 		if err != nil {
-			b.pause(admission.model.ID, err.Error())
-			return
+			retryPause = err.Error()
+		} else if bound > 0 && rec.UncertainRetries > (math.MaxInt64-cost)/bound {
+			retryPause = "estimated cost overflowed"
+		} else {
+			retryReserve = bound * rec.UncertainRetries
 		}
-		if bound > 0 && rec.UncertainRetries > (math.MaxInt64-cost)/bound {
-			b.pause(admission.model.ID, "estimated cost overflowed")
-			return
-		}
-		retries := bound * rec.UncertainRetries
-		cost += retries
-		reserve += retries
 	}
-	if cost > math.MaxInt64-b.spent {
+	totalCost := cost + retryReserve
+	totalReserve := reserve + retryReserve
+	if totalCost > math.MaxInt64-b.spent {
 		b.pause(admission.model.ID, "estimated cost overflowed")
 		return
 	}
-	b.spent += cost
-	b.reserved += reserve
-	if reserve > 0 {
-		b.conservativeEstimates += rec.UncertainRetries
+	b.spent += totalCost
+	b.reserved += totalReserve
+	if totalReserve > 0 {
+		if retryPause == "" {
+			b.conservativeEstimates += rec.UncertainRetries
+		}
 		if !complete && !rec.UpstreamRejected {
 			b.conservativeEstimates++
 		}
 		slog.Warn("upstream usage incomplete; reserved conservative token cost",
-			"model", admission.model.ID, "reserved_usd", float64(reserve)/nanoUSD)
+			"model", admission.model.ID, "reserved_usd", float64(totalReserve)/nanoUSD)
+	}
+	if retryPause != "" {
+		b.pause(admission.model.ID, retryPause)
 	}
 }
 
@@ -266,6 +283,33 @@ func estimateIncompleteTokenCost(model Model, rec RequestRecord) (int64, error) 
 	}
 	credits := float64(maxInput)*inputPrice + float64(rec.OutputTokens)*outputPrice
 	return creditsToNanoUSD(model.Billing.BatchSize, credits)
+}
+
+func estimateIterationTokenCost(billing ModelBilling, backend string, iterations []TokenUsageIteration) (int64, error) {
+	var total int64
+	for _, iter := range iterations {
+		if !iter.InputUsageKnown || !iter.OutputUsageKnown {
+			return 0, errors.New("upstream omitted token usage for an iteration")
+		}
+		cost, err := estimateTokenCost(billing, RequestRecord{
+			Backend:                backend,
+			InputTokens:            iter.InputTokens,
+			OutputTokens:           iter.OutputTokens,
+			CachedTokens:           iter.CachedTokens,
+			CacheCreationTokens:    iter.CacheCreationTokens,
+			CacheWrite5mTokens:     iter.CacheWrite5mTokens,
+			CacheWrite1hTokens:     iter.CacheWrite1hTokens,
+			CacheWriteDetailsKnown: iter.CacheWriteDetailsKnown,
+		})
+		if err != nil {
+			return 0, err
+		}
+		if cost > math.MaxInt64-total {
+			return 0, errors.New("estimated cost is invalid or too large")
+		}
+		total += cost
+	}
+	return total, nil
 }
 
 func estimateTokenCost(billing ModelBilling, rec RequestRecord) (int64, error) {

@@ -137,6 +137,4 @@ func (h *Handler) streamChatToAnthropic(w http.ResponseWriter, resp *http.Respon
 			break
 		}
 	}
-	input, output, cached := streamState.TokenCounts()
-	rec.InputTokens, rec.OutputTokens, rec.CachedTokens = int64(input), int64(output), int64(cached)
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/tonghaoch/copilot-proxy-go/internal/api"
+	"github.com/tonghaoch/copilot-proxy-go/internal/service"
 	"github.com/tonghaoch/copilot-proxy-go/internal/state"
 )
 
@@ -16,6 +17,11 @@ func (h *Handler) handleWithResponsesAPI(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	body, err := json.Marshal(payload)
+	if err != nil {
+		api.ForwardError(w, err)
+		return
+	}
+	body, err = service.PrepareResponsesBody(r.Context(), body)
 	if err != nil {
 		api.ForwardError(w, err)
 		return

@@ -81,11 +81,11 @@ func (s *AnthropicStreamState) TranslateChunk(chunk *ChatCompletionChunk) []SSEE
 				},
 			},
 		})
+	} else if chunk.Usage != nil {
+		s.captureUsage(chunk.Usage)
 	}
 
 	if len(chunk.Choices) == 0 {
-		// Usage-only chunk at the end
-		s.captureUsage(chunk.Usage)
 		return events
 	}
 
@@ -257,7 +257,6 @@ func (s *AnthropicStreamState) TranslateChunk(chunk *ChatCompletionChunk) []SSEE
 
 	// Handle finish_reason
 	if choice.FinishReason != nil {
-		s.captureUsage(chunk.Usage)
 		events = append(events, s.finish(mapStopReason(*choice.FinishReason))...)
 	}
 

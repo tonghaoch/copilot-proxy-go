@@ -25,6 +25,12 @@ const (
 )
 
 func prepareResponsesBody(ctx context.Context, body []byte) ([]byte, error) {
+	return PrepareResponsesBody(ctx, body)
+}
+
+// PrepareResponsesBody compacts or optimizes oversized Responses request bodies
+// locally before upstream dispatch.
+func PrepareResponsesBody(ctx context.Context, body []byte) ([]byte, error) {
 	if len(body) <= maxResponsesBodySize {
 		return body, nil
 	}
