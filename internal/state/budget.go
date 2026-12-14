@@ -182,10 +182,6 @@ func (b *TokenBudget) Complete(admission *BudgetAdmission, rec RequestRecord) {
 		b.pause(admission.model.ID, "upstream backend differed from the admitted pricing")
 		return
 	}
-	if rec.UncertainRetries > 0 && rec.MultiIterationRisk {
-		b.pause(admission.model.ID, "uncertain retry of a multi-iteration request has no cost bound")
-		return
-	}
 	complete := rec.InputUsageKnown && (admission.backend == "embeddings" || rec.OutputUsageKnown)
 	if admission.anthropicBase != nil {
 		speed, geo := admission.speed, admission.inferenceGeo
@@ -239,13 +235,17 @@ func (b *TokenBudget) Complete(admission *BudgetAdmission, rec RequestRecord) {
 	var retryReserve int64
 	var retryPause string
 	if rec.UncertainRetries > 0 {
-		bound, err := estimateIncompleteTokenCost(admission.model, RequestRecord{Backend: admission.backend})
-		if err != nil {
-			retryPause = err.Error()
-		} else if bound > 0 && rec.UncertainRetries > (math.MaxInt64-cost)/bound {
-			retryPause = "estimated cost overflowed"
+		if rec.MultiIterationRisk {
+			retryPause = "uncertain retry of a multi-iteration request has no cost bound"
 		} else {
-			retryReserve = bound * rec.UncertainRetries
+			bound, err := estimateIncompleteTokenCost(admission.model, RequestRecord{Backend: admission.backend})
+			if err != nil {
+				retryPause = err.Error()
+			} else if bound > 0 && rec.UncertainRetries > (math.MaxInt64-cost)/bound {
+				retryPause = "estimated cost overflowed"
+			} else {
+				retryReserve = bound * rec.UncertainRetries
+			}
 		}
 	}
 	totalCost := cost + retryReserve

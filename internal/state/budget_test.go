@@ -246,8 +246,25 @@ func TestBudgetPausesForUncertainMultiIterationRetries(t *testing.T) {
 	budget.Complete(admission, RequestRecord{Backend: "messages", UpstreamAttempted: true,
 		InputUsageKnown: true, OutputUsageKnown: true, InputTokens: 10, OutputTokens: 5,
 		UncertainRetries: 1, MultiIterationRisk: true})
-	if got := budget.Snapshot(); !got.Blocked || got.Reason == "" {
-		t.Fatalf("budget = %+v, want admission paused", got)
+	got := budget.Snapshot()
+	if !got.Blocked || !got.AccountingPaused || got.Reason == "" ||
+		math.Abs(got.ReportedUsageUSD-0.02) > 1e-9 ||
+		math.Abs(got.EstimatedSpentUSD-0.02) > 1e-9 ||
+		math.Abs(got.ProviderSpentUSD["copilot"]-0.02) > 1e-9 ||
+		got.ReservedUSD != 0 {
+		t.Fatalf("budget = %+v, want admission paused with known final charge 0.02 recorded", got)
+	}
+
+	budget, _ = NewTokenBudget(100)
+	admission, err = budget.Admit(model, "messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget.Complete(admission, RequestRecord{Backend: "messages", UpstreamAttempted: true,
+		UpstreamRejected: true, UncertainRetries: 1, MultiIterationRisk: true})
+	got = budget.Snapshot()
+	if !got.Blocked || !got.AccountingPaused || got.EstimatedSpentUSD != 0 || got.ReservedUSD != 0 {
+		t.Fatalf("rejected retry budget = %+v, want admission paused with 0 spent", got)
 	}
 }
 
