@@ -67,6 +67,7 @@ func TestIncompleteRequestBodyTimeout(t *testing.T) {
 	}{
 		{http.StatusRequestTimeout, `{"error":{"message":"Timed out reading request body. Try again, or use a smaller request size."}}`, true},
 		{http.StatusRequestTimeout, `{"message":"Timed out reading request body. Try again, or use a smaller request size."}`, true},
+		{http.StatusRequestTimeout, `{"error":{"message":"The model timed out"},"message":"Timed out reading request body. Try again, or use a smaller request size."}`, false},
 		{http.StatusRequestTimeout, `{"error":{"message":"The model timed out"}}`, false},
 		{http.StatusRequestTimeout, `not json`, false},
 		{http.StatusBadRequest, `{"error":{"message":"Timed out reading request body. Try again, or use a smaller request size."}}`, false},
@@ -76,5 +77,41 @@ func TestIncompleteRequestBodyTimeout(t *testing.T) {
 		if got := err.IncompleteRequestBody(); got != tt.want {
 			t.Errorf("status=%d body=%s: got %v, want %v", tt.status, tt.body, got, tt.want)
 		}
+	}
+}
+
+func TestForwardErrorEnvelopePrecedence(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		want ErrorDetail
+	}{
+		{
+			name: "nested error overrides status and top level",
+			body: `{"message":"outer","type":"other","error":{"message":"inner","type":"nested_error"}}`,
+			want: ErrorDetail{Message: "inner", Type: "nested_error"},
+		},
+		{
+			name: "top level message keeps status type",
+			body: `{"message":"outer","type":"other","error":{"type":"unused"}}`,
+			want: ErrorDetail{Message: "outer", Type: "invalid_request_error"},
+		},
+		{
+			name: "invalid JSON keeps status and message",
+			body: `not json`,
+			want: ErrorDetail{Message: "bad request", Type: "invalid_request_error"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ForwardError(recorder, &HTTPError{Message: "bad request", StatusCode: http.StatusBadRequest, Body: tt.body})
+			var response ErrorResponse
+			if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Error != tt.want {
+				t.Fatalf("got %+v, want %+v", response.Error, tt.want)
+			}
+		})
 	}
 }

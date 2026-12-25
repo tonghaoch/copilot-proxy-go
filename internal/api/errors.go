@@ -31,25 +31,29 @@ func (e *HTTPError) Error() string {
 
 func (e *HTTPError) Unwrap() error { return e.Cause }
 
+// ParseUpstreamError prefers error.message over the top-level message.
+// Only a nested error type overrides the status-derived type in ForwardError.
+func ParseUpstreamError(body string) (detail ErrorDetail, nested bool) {
+	var envelope struct {
+		ErrorDetail
+		Error ErrorDetail `json:"error"`
+	}
+	if json.Unmarshal([]byte(body), &envelope) != nil {
+		return ErrorDetail{}, false
+	}
+	if envelope.Error.Message != "" {
+		return envelope.Error, true
+	}
+	return envelope.ErrorDetail, false
+}
+
 // IncompleteRequestBody reports the upstream rejection that precedes inference.
 func (e *HTTPError) IncompleteRequestBody() bool {
 	if e.StatusCode != http.StatusRequestTimeout {
 		return false
 	}
-	var body struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-		Message string `json:"message"`
-	}
-	if json.Unmarshal([]byte(e.Body), &body) != nil {
-		return false
-	}
-	message := body.Error.Message
-	if message == "" {
-		message = body.Message
-	}
-	return strings.EqualFold(strings.TrimSpace(message), "Timed out reading request body. Try again, or use a smaller request size.")
+	detail, _ := ParseUpstreamError(e.Body)
+	return strings.EqualFold(strings.TrimSpace(detail.Message), "Timed out reading request body. Try again, or use a smaller request size.")
 }
 
 // InvalidRequest creates a client-facing 400 error for malformed or invalid
@@ -124,23 +128,12 @@ func ForwardError(w http.ResponseWriter, err error) {
 		} else {
 			errType = ErrorTypeForStatus(statusCode)
 		}
-		// Try to parse the body as JSON error
-		var parsed struct {
-			Error struct {
-				Message string `json:"message"`
-				Type    string `json:"type"`
-			} `json:"error"`
-			Message string `json:"message"`
+		detail, nested := ParseUpstreamError(httpErr.Body)
+		if detail.Message != "" {
+			message = detail.Message
 		}
-		if json.Unmarshal([]byte(httpErr.Body), &parsed) == nil {
-			if parsed.Error.Message != "" {
-				message = parsed.Error.Message
-				if parsed.Error.Type != "" {
-					errType = parsed.Error.Type
-				}
-			} else if parsed.Message != "" {
-				message = parsed.Message
-			}
+		if nested && detail.Type != "" {
+			errType = detail.Type
 		}
 	}
 

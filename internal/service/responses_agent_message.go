@@ -12,19 +12,8 @@ import (
 
 var agentHydrationFailure = regexp.MustCompile(`^The encrypted content for item (amsg_[a-zA-Z0-9_-]+) could not be verified\. Reason: encrypted content hydration failed: Encrypted content could not be decrypted or parsed\.$`)
 
-// Accept the two upstream error envelopes handled by api.ForwardError.
 func rejectedAgentMessageID(rejection string) string {
-	var failure struct {
-		api.ErrorDetail
-		Error api.ErrorDetail `json:"error"`
-	}
-	if json.Unmarshal([]byte(rejection), &failure) != nil {
-		return ""
-	}
-	detail := failure.Error
-	if detail.Message == "" {
-		detail = failure.ErrorDetail
-	}
+	detail, _ := api.ParseUpstreamError(rejection)
 	if detail.Type != "" && detail.Type != "invalid_request_error" {
 		return ""
 	}
@@ -81,9 +70,14 @@ func withoutRejectedAgentContent(body []byte, rejection string) ([]byte, bool) {
 // Positional metadata must stay aligned with the retained content parts.
 func removeEncryptedAgentParts(item map[string]any) bool {
 	content, _ := item["content"].([]any)
-	metadata, _ := item["internal_chat_message_metadata_passthrough"].(map[string]any)
-	entries, _ := metadata["content_item_metadata"].([]any)
-	if entries != nil && len(entries) != len(content) {
+	rawMetadata, hasMetadata := item["internal_chat_message_metadata_passthrough"]
+	metadata, ok := rawMetadata.(map[string]any)
+	if hasMetadata && !ok {
+		return false
+	}
+	rawEntries, hasEntries := metadata["content_item_metadata"]
+	entries, ok := rawEntries.([]any)
+	if hasEntries && (!ok || len(entries) != len(content)) {
 		return false
 	}
 
