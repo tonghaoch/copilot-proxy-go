@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/tonghaoch/copilot-proxy-go/internal/api"
+	"github.com/tonghaoch/copilot-proxy-go/internal/service"
 	"github.com/tonghaoch/copilot-proxy-go/internal/state"
 )
 
@@ -20,12 +21,21 @@ func (h *Handler) handleWithResponsesAPI(w http.ResponseWriter, r *http.Request,
 		api.ForwardError(w, err)
 		return
 	}
+	body, err = service.PrepareResponsesBody(r.Context(), body)
+	if err != nil {
+		api.ForwardError(w, err)
+		return
+	}
 	isAgent := forceAgent || isInitiatorAgent(req.Messages)
 	vision := hasVision(req.Messages)
 	slog.Info("responses API backend", "model", payload.Model, "stream", payload.Stream,
 		"initiator", initiatorStr(isAgent), "vision", vision)
+	if !beginUpstreamAttempt(w, r, rec) {
+		return
+	}
 	resp, err := h.copilot.ProxyResponses(r.Context(), body, isAgent, vision)
 	if err != nil {
+		markUpstreamFailure(rec, err)
 		api.ForwardError(w, err)
 		return
 	}
@@ -56,6 +66,7 @@ func (h *Handler) streamResponsesToAnthropic(w http.ResponseWriter, resp *http.R
 	}
 	streamState := NewResponsesStreamState(model)
 	if err := h.streams.Read(resp.Body, func(eventType, data string) error {
+		captureResponsesStreamUsage(eventType, data, rec)
 		events, err := streamState.TranslateEvent(eventType, data)
 		if err != nil {
 			return err

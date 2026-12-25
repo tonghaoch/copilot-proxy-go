@@ -26,6 +26,42 @@ type RequestRecord struct {
 	LatencyMs           int64     `json:"latency_ms"`
 	StatusCode          int       `json:"status_code"`
 	Error               string    `json:"error,omitempty"`
+
+	UpstreamAttempted      bool                  `json:"-"`
+	UpstreamRejected       bool                  `json:"-"`
+	UncertainRetries       int64                 `json:"-"`
+	InputUsageKnown        bool                  `json:"-"`
+	OutputUsageKnown       bool                  `json:"-"`
+	CacheWrite5mTokens     int64                 `json:"cache_write_5m_tokens,omitempty"`
+	CacheWrite1hTokens     int64                 `json:"cache_write_1h_tokens,omitempty"`
+	CacheWriteDetailsKnown bool                  `json:"cache_write_details_known,omitempty"`
+	CacheWriteUsageKnown   bool                  `json:"-"`
+	UsageIterations        []TokenUsageIteration `json:"-"`
+	MultiIterationRisk     bool                  `json:"-"`
+	RequireIterations      bool                  `json:"-"`
+	CompactionObserved     bool                  `json:"-"`
+	MessageObserved        bool                  `json:"-"`
+	UsageAccountingError   string                `json:"-"`
+}
+
+// MayHaveMultipleIterations considers both the request options and any
+// evidence of extra billable work in the response.
+func (r *RequestRecord) MayHaveMultipleIterations() bool {
+	return r.MultiIterationRisk || r.RequireIterations || r.CompactionObserved || len(r.UsageIterations) > 1
+}
+
+// TokenUsageIteration holds a single Anthropic sampling or compaction charge.
+type TokenUsageIteration struct {
+	Type                   string
+	InputTokens            int64
+	OutputTokens           int64
+	CachedTokens           int64
+	CacheCreationTokens    int64
+	CacheWrite5mTokens     int64
+	CacheWrite1hTokens     int64
+	InputUsageKnown        bool
+	OutputUsageKnown       bool
+	CacheWriteDetailsKnown bool
 }
 
 // ClaudeMDFile represents an extracted CLAUDE.md file from the system prompt.
@@ -62,6 +98,8 @@ type Aggregates struct {
 	TotalOutputTokens        int64            `json:"total_output_tokens"`
 	TotalCachedTokens        int64            `json:"total_cached_tokens"`
 	TotalCacheCreationTokens int64            `json:"total_cache_creation_tokens"`
+	TotalCacheWrite5mTokens  int64            `json:"total_cache_write_5m_tokens"`
+	TotalCacheWrite1hTokens  int64            `json:"total_cache_write_1h_tokens"`
 	ModelCounts              map[string]int64 `json:"model_counts"`
 	BackendCounts            map[string]int64 `json:"backend_counts"`
 	TypeCounts               map[string]int64 `json:"type_counts"`
@@ -116,6 +154,10 @@ func (m *metricsStore) RecordRequest(rec RequestRecord) {
 	m.agg.TotalOutputTokens += rec.OutputTokens
 	m.agg.TotalCachedTokens += rec.CachedTokens
 	m.agg.TotalCacheCreationTokens += rec.CacheCreationTokens
+	if rec.CacheWriteDetailsKnown {
+		m.agg.TotalCacheWrite5mTokens += rec.CacheWrite5mTokens
+		m.agg.TotalCacheWrite1hTokens += rec.CacheWrite1hTokens
+	}
 
 	model := rec.RoutedModel
 	if model == "" {

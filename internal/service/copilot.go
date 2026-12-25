@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tonghaoch/copilot-proxy-go/internal/api"
@@ -164,6 +166,31 @@ func (c *Client) ProxyEmbeddings(ctx context.Context, body []byte) (*http.Respon
 // interactionTypeKey carries the kind of interaction on a request context.
 type interactionTypeKey struct{}
 
+type retryTrackerKey struct{}
+
+// ErrRequestNotSent identifies local failures before any HTTP attempt.
+var ErrRequestNotSent = errors.New("upstream request not sent")
+
+// RetryTracker counts earlier attempts whose token usage is unknown.
+type RetryTracker struct {
+	uncertain atomic.Int64
+}
+
+func WithRetryTracker(ctx context.Context) (context.Context, *RetryTracker) {
+	tracker := &RetryTracker{}
+	return context.WithValue(ctx, retryTrackerKey{}, tracker), tracker
+}
+
+func (t *RetryTracker) Uncertain() int64 {
+	return t.uncertain.Load()
+}
+
+func recordUncertainRetry(ctx context.Context) {
+	if tracker, ok := ctx.Value(retryTrackerKey{}).(*RetryTracker); ok {
+		tracker.uncertain.Add(1)
+	}
+}
+
 // WithSubagentInteraction marks ctx as a subagent request. The official client
 // sends X-Interaction-Type: conversation-subagent for these instead of
 // conversation-agent.
@@ -210,13 +237,39 @@ func (c *Client) doCopilotRequest(ctx context.Context, method, path string, body
 	}
 
 	refreshedToken := false
+	priorAttemptUncertain := false
+	pendingUncertain := false
+	retriedIncompleteBody := false
+	var nextClient HTTPDoer
+	var pendingRejection *api.HTTPError
 	for attempt := 0; attempt < c.retry.MaxAttempts; attempt++ {
 		req, err := buildRequest()
+		client := c.httpClient()
+		if nextClient != nil {
+			client, nextClient = nextClient, nil
+		}
+		// Header construction or token refresh can outlast the caller.
+		// Until Do starts, the preceding attempt is still the last one.
+		if err == nil {
+			err = ctx.Err()
+		}
 		if err != nil {
-			return nil, fmt.Errorf("creating upstream request: %w", err)
+			if pendingRejection != nil {
+				pendingRejection.Cause = err
+				return nil, pendingRejection
+			}
+			if attempt == 0 {
+				return nil, fmt.Errorf("%w: %w", ErrRequestNotSent, err)
+			}
+			return nil, fmt.Errorf("preparing upstream retry: %w", err)
+		}
+		pendingRejection = nil
+		if pendingUncertain {
+			recordUncertainRetry(ctx)
+			pendingUncertain = false
 		}
 		started := time.Now()
-		resp, err := c.httpClient().Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			// Dropped connections are replayable (the body is rebuilt each
 			// attempt); a cancelled context is not — the caller is gone.
@@ -229,6 +282,8 @@ func (c *Client) doCopilotRequest(ctx context.Context, method, path string, body
 			if waitErr := c.retry.Wait(ctx, delay); waitErr != nil {
 				return nil, fmt.Errorf("waiting to retry upstream request: %w", waitErr)
 			}
+			priorAttemptUncertain = true
+			pendingUncertain = true
 			continue
 		}
 		slog.Debug("upstream response", "method", method, "path", path, "status", resp.StatusCode,
@@ -238,16 +293,52 @@ func (c *Client) doCopilotRequest(ctx context.Context, method, path string, body
 			return resp, nil
 		}
 		if isTokenExpired(resp.StatusCode) && !refreshedToken {
-			drainAndClose(resp.Body)
+			httpErr := api.NewHTTPError(resp)
+			resp.Body.Close()
+			httpErr.PriorAttemptUncertain = priorAttemptUncertain
 			refreshedToken = true
 			slog.Warn("upstream auth error; refreshing token", "path", path, "status", resp.StatusCode)
 			if c.refreshToken == nil {
-				return nil, fmt.Errorf("token refresh is not configured")
+				httpErr.Cause = fmt.Errorf("token refresh is not configured")
+				slog.Error("upstream token refresh failed", "error", httpErr.Cause)
+				return nil, httpErr
 			}
 			if err := c.refreshToken(); err != nil {
-				return nil, fmt.Errorf("token refresh failed: %w", err)
+				httpErr.Cause = fmt.Errorf("token refresh failed: %w", err)
+				slog.Error("upstream token refresh failed", "error", httpErr.Cause)
+				return nil, httpErr
 			}
+			// With no attempt left, the definite rejection is the result; the
+			// refreshed token still serves the next request.
+			if attempt+1 >= c.retry.MaxAttempts {
+				return nil, httpErr
+			}
+			pendingRejection = httpErr
 			continue
+		}
+		if resp.StatusCode == http.StatusRequestTimeout {
+			httpErr := api.NewHTTPError(resp)
+			resp.Body.Close()
+			httpErr.PriorAttemptUncertain = priorAttemptUncertain
+			if httpErr.IncompleteRequestBody() && !retriedIncompleteBody && !priorAttemptUncertain && attempt+1 < c.retry.MaxAttempts {
+				delay := retryDelay(resp, attempt, c.retry)
+				if delay <= c.retry.MaxRetryAfter {
+					retriedIncompleteBody = true
+					var ok bool
+					nextClient, ok = freshConnectionClient(c.httpClient())
+					if !ok {
+						return nil, httpErr
+					}
+					slog.Warn("retrying incomplete upstream upload", "path", path, "attempt", attempt+1, "delay", delay)
+					if err := c.retry.Wait(ctx, delay); err != nil {
+						httpErr.Cause = fmt.Errorf("waiting to retry upstream request: %w", err)
+						return nil, httpErr
+					}
+					pendingRejection = httpErr
+					continue
+				}
+			}
+			return nil, httpErr
 		}
 		if isRetryableStatus(resp.StatusCode) && attempt+1 < c.retry.MaxAttempts {
 			delay := retryDelay(resp, attempt, c.retry)
@@ -255,23 +346,61 @@ func (c *Client) doCopilotRequest(ctx context.Context, method, path string, body
 			if resp.StatusCode == http.StatusTooManyRequests && delay > c.retry.MaxRetryAfter {
 				httpErr := api.NewHTTPError(resp)
 				resp.Body.Close()
+				httpErr.PriorAttemptUncertain = priorAttemptUncertain
 				slog.Warn("rate limited beyond retry window; returning to caller",
 					"path", path, "retry_after", delay)
 				return nil, httpErr
 			}
-			drainAndClose(resp.Body)
+			var rejected *api.HTTPError
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+				rejected = api.NewHTTPError(resp)
+				rejected.PriorAttemptUncertain = priorAttemptUncertain
+				resp.Body.Close()
+			} else {
+				drainAndClose(resp.Body)
+			}
 			slog.Warn("retrying transient upstream response", "path", path, "status", resp.StatusCode,
 				"attempt", attempt+1, "delay", delay)
 			if err := c.retry.Wait(ctx, delay); err != nil {
+				if rejected != nil {
+					rejected.Cause = fmt.Errorf("waiting to retry upstream request: %w", err)
+					return nil, rejected
+				}
 				return nil, fmt.Errorf("waiting to retry upstream request: %w", err)
+			}
+			pendingRejection = rejected
+			if resp.StatusCode >= http.StatusInternalServerError {
+				priorAttemptUncertain = true
+				pendingUncertain = true
 			}
 			continue
 		}
 		httpErr := api.NewHTTPError(resp)
 		resp.Body.Close()
+		httpErr.PriorAttemptUncertain = priorAttemptUncertain
 		return nil, httpErr
 	}
 	return nil, fmt.Errorf("upstream request retry exhausted")
+}
+
+func freshConnectionClient(doer HTTPDoer) (HTTPDoer, bool) {
+	client, ok := doer.(*http.Client)
+	if !ok {
+		return nil, false
+	}
+	roundTripper := client.Transport
+	if roundTripper == nil {
+		roundTripper = http.DefaultTransport
+	}
+	transport, ok := roundTripper.(*http.Transport)
+	if !ok {
+		return nil, false
+	}
+	fresh := *client
+	freshTransport := transport.Clone()
+	freshTransport.DisableKeepAlives = true
+	fresh.Transport = freshTransport
+	return &fresh, true
 }
 
 func normalizeRetryPolicy(policy RetryPolicy) RetryPolicy {
