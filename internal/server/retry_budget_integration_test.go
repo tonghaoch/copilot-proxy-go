@@ -42,9 +42,12 @@ func TestBudgetAccountsEarlierUncertainAttempts(t *testing.T) {
 		finalStatus int
 		reported    float64
 		reserved    float64
+		compaction  bool
 	}{
-		{"success after two lost responses", 2, http.StatusOK, 0.028, 4.4},
-		{"rejected upload after a lost response", 1, http.StatusRequestTimeout, 0, 2.2},
+		{"success after two lost responses", 2, http.StatusOK, 0.028, 4.4, false},
+		{"rejected upload after a lost response", 1, http.StatusRequestTimeout, 0, 2.2, false},
+		{"compaction retry succeeds", 2, http.StatusOK, 0.028, 0, true},
+		{"compaction retry rejected", 1, http.StatusRequestTimeout, 0, 0, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			transport := &retryBudgetTransport{failures: tt.failures, finalStatus: tt.finalStatus}
@@ -64,36 +67,39 @@ func TestBudgetAccountsEarlierUncertainAttempts(t *testing.T) {
 			}
 			h := handler.New(handler.Dependencies{State: models, Metrics: &contractMetrics{}, Copilot: upstream, Budget: budget})
 			srv := server.NewWithHandler(server.Options{}, h)
-			response := serveBudgetRequest(srv, http.MethodPost, "/v1/messages",
-				`{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"hello"}]}`)
+			body := `{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"hello"}]}`
+			wantEstimates := int64(tt.failures)
+			if tt.compaction {
+				body = `{"model":"test-model","max_tokens":20,"context_management":{"edits":[{"type":"compact_20260112"}]},"messages":[{"role":"user","content":"hello"}]}`
+				wantEstimates = 0
+			}
+			response := serveBudgetRequest(srv, http.MethodPost, "/v1/messages", body)
 			got := budget.Snapshot()
 			if response.Code != tt.finalStatus || transport.calls != tt.failures+1 ||
 				math.Abs(got.ReportedUsageUSD-tt.reported) > 1e-9 ||
-				math.Abs(got.ReservedUSD-tt.reserved) > 1e-9 || got.ConservativeEstimates != int64(tt.failures) {
+				math.Abs(got.ReservedUSD-tt.reserved) > 1e-9 || got.ConservativeEstimates != wantEstimates ||
+				got.AccountingPaused != tt.compaction {
 				t.Fatalf("status=%d calls=%d budget=%+v body=%s", response.Code, transport.calls, got, response.Body.String())
 			}
 		})
 	}
 }
 
-func TestBudgetIgnoresResponsesCancelledDuringLocalPayloadPrep(t *testing.T) {
-	const oversized = (32 << 20) + 1024
-	padding := strings.Repeat("a", oversized)
+func TestBudgetIgnoresRequestsCancelledBeforeDispatch(t *testing.T) {
+	padding := strings.Repeat("a", (32<<20)+1024)
+	const message = `{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"hello"}]}`
+	const input = `{"model":"test-model","input":"hello"}`
 	tests := []struct {
-		name string
-		path string
-		body string
+		name, path, endpoint, body string
 	}{
-		{
-			name: "responses",
-			path: "/v1/responses",
-			body: `{"model":"test-model","input":"` + padding + `"}`,
-		},
-		{
-			name: "messages-via-responses",
-			path: "/v1/messages",
-			body: `{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"` + padding + `"}]}`,
-		},
+		{"oversized responses", "/v1/responses", "/responses", strings.Replace(input, "hello", padding, 1)},
+		{"oversized messages via responses", "/v1/messages", "/responses", strings.Replace(message, "hello", padding, 1)},
+		{"responses", "/v1/responses", "/responses", input},
+		{"messages via responses", "/v1/messages", "/responses", message},
+		{"native messages", "/v1/messages", "/v1/messages", message},
+		{"messages via chat", "/v1/messages", "/chat/completions", message},
+		{"chat", "/v1/chat/completions", "/chat/completions", message},
+		{"embeddings", "/v1/embeddings", "/embeddings", input},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -103,7 +109,7 @@ func TestBudgetIgnoresResponsesCancelledDuringLocalPayloadPrep(t *testing.T) {
 				BuildHeaders: func() http.Header { return make(http.Header) },
 				BuildURL:     func(path string) string { return "https://example.test" + path },
 			})
-			model := pricedBudgetModel(t, []string{"/responses"})
+			model := pricedBudgetModel(t, []string{tt.endpoint})
 			model.Capabilities.Limits = state.ModelLimits{MaxContextWindowTokens: 1000, MaxOutputTokens: 100}
 			models := &state.State{}
 			models.SetModels([]state.Model{model})
@@ -170,5 +176,50 @@ func TestBudgetRecordsKnownEmbeddingsChargeWhenUncertainRetryCannotBePriced(t *t
 	got := budget.Snapshot()
 	if !got.Blocked || !got.AccountingPaused || math.Abs(got.ReportedUsageUSD-0.01) > 1e-9 || math.Abs(got.EstimatedSpentUSD-0.01) > 1e-9 || got.ReservedUSD != 0 {
 		t.Fatalf("budget = %+v, want paused with reported_usage_usd=0.01", got)
+	}
+}
+
+func TestBudgetCancellationDuringDispatchPreparation(t *testing.T) {
+	for _, tt := range []struct {
+		name                               string
+		firstStatus, wantCalls, wantStatus int
+		wantReserve                        float64
+	}{
+		{"before first dispatch", 200, 0, 500, 0},
+		{"after rejected attempt", 401, 1, 401, 0},
+		{"after uncertain attempt", 503, 1, 500, 2.2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			transport := &retryBudgetTransport{finalStatus: tt.firstStatus}
+			upstream := service.NewClientWithOptions(service.ClientOptions{
+				HTTPClient: transport,
+				BuildHeaders: func() http.Header {
+					if transport.calls == tt.wantCalls && tt.firstStatus != 401 {
+						cancel()
+					}
+					return make(http.Header)
+				},
+				BuildURL:     func(path string) string { return "https://example.test" + path },
+				RefreshToken: func() error { cancel(); return nil },
+				Retry:        service.RetryPolicy{Wait: func(context.Context, time.Duration) error { return nil }},
+			})
+			model := pricedBudgetModel(t, []string{"/v1/messages"})
+			model.Capabilities.Limits = state.ModelLimits{MaxContextWindowTokens: 1000, MaxOutputTokens: 100}
+			models := &state.State{}
+			models.SetModels([]state.Model{model})
+			budget, _ := state.NewTokenBudget(100)
+			h := handler.New(handler.Dependencies{State: models, Metrics: &contractMetrics{}, Copilot: upstream, Budget: budget})
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages",
+				strings.NewReader(`{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"hello"}]}`))
+			w := httptest.NewRecorder()
+			h.Messages(w, req)
+			got := budget.Snapshot()
+			if transport.calls != tt.wantCalls || w.Code != tt.wantStatus || got.InFlight != 0 ||
+				got.Blocked || got.ReportedUsageUSD != 0 || math.Abs(got.ReservedUSD-tt.wantReserve) > 1e-9 {
+				t.Fatalf("calls=%d status=%d budget=%+v", transport.calls, w.Code, got)
+			}
+		})
 	}
 }

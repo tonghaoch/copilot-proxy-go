@@ -121,8 +121,8 @@ func TestCancelledContextIsNotRetried(t *testing.T) {
 	if _, err := client.ProxyResponses(ctx, []byte(`{}`), false, false); err == nil {
 		t.Fatal("want an error for a cancelled context")
 	}
-	if got := transport.attempts.Load(); got != 1 {
-		t.Errorf("attempts = %d, want 1 (no retry after cancellation)", got)
+	if got := transport.attempts.Load(); got != 0 {
+		t.Errorf("attempts = %d, want 0 (cancelled before dispatch)", got)
 	}
 }
 

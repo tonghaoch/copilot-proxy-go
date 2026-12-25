@@ -70,7 +70,24 @@ func (h *Handler) admitBudget(w http.ResponseWriter, tracked *trackedRequest, mo
 	return true
 }
 
+// Check after local preparation. Once dispatch starts, cancellation alone
+// cannot tell us whether the upstream incurred a charge.
+func beginUpstreamAttempt(w http.ResponseWriter, r *http.Request, rec *state.RequestRecord) bool {
+	if err := r.Context().Err(); err != nil {
+		api.ForwardError(w, err)
+		return false
+	}
+	rec.UpstreamAttempted = true
+	return true
+}
+
 func markUpstreamFailure(rec *state.RequestRecord, err error) {
+	if errors.Is(err, service.ErrRequestNotSent) {
+		// Like a rejection, the final attempt is free. Keep any earlier
+		// uncertain attempts tracked across handler-level retries.
+		rec.UpstreamRejected = true
+		return
+	}
 	var upstream *api.HTTPError
 	if errors.As(err, &upstream) && upstream.StatusCode >= 400 && upstream.StatusCode < 500 &&
 		(upstream.StatusCode != http.StatusRequestTimeout || upstream.IncompleteRequestBody()) {

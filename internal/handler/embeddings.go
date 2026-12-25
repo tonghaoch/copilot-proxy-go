@@ -55,7 +55,9 @@ func (h *Handler) Embeddings(w http.ResponseWriter, r *http.Request) {
 	if !h.admitBudget(w, tracked, h.state.FindModel(model), "embeddings") {
 		return
 	}
-	rec.UpstreamAttempted = true
+	if !beginUpstreamAttempt(w, r, rec) {
+		return
+	}
 	resp, err := h.copilot.ProxyEmbeddings(r.Context(), body)
 	if err != nil {
 		markUpstreamFailure(rec, err)

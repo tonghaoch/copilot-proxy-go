@@ -83,7 +83,9 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	rec.UpstreamAttempted = true
+	if !beginUpstreamAttempt(w, r, rec) {
+		return
+	}
 	resp, err := h.copilot.ProxyChatCompletionEx(r.Context(), body, isAgent, false)
 	if err != nil {
 		markUpstreamFailure(rec, err)

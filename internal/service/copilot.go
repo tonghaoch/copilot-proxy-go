@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -167,6 +168,9 @@ type interactionTypeKey struct{}
 
 type retryTrackerKey struct{}
 
+// ErrRequestNotSent identifies local failures before any HTTP attempt.
+var ErrRequestNotSent = errors.New("upstream request not sent")
+
 // RetryTracker counts earlier attempts whose token usage is unknown.
 type RetryTracker struct {
 	uncertain atomic.Int64
@@ -237,20 +241,34 @@ func (c *Client) doCopilotRequest(ctx context.Context, method, path string, body
 	pendingUncertain := false
 	retriedIncompleteBody := false
 	var nextClient HTTPDoer
+	var pendingRejection *api.HTTPError
 	for attempt := 0; attempt < c.retry.MaxAttempts; attempt++ {
 		req, err := buildRequest()
-		if err != nil {
-			return nil, fmt.Errorf("creating upstream request: %w", err)
+		client := c.httpClient()
+		if nextClient != nil {
+			client, nextClient = nextClient, nil
 		}
+		// Header construction or token refresh can outlast the caller.
+		// Until Do starts, the preceding attempt is still the last one.
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			if pendingRejection != nil {
+				pendingRejection.Cause = err
+				return nil, pendingRejection
+			}
+			if attempt == 0 {
+				return nil, fmt.Errorf("%w: %w", ErrRequestNotSent, err)
+			}
+			return nil, fmt.Errorf("preparing upstream retry: %w", err)
+		}
+		pendingRejection = nil
 		if pendingUncertain {
 			recordUncertainRetry(ctx)
 			pendingUncertain = false
 		}
 		started := time.Now()
-		client := c.httpClient()
-		if nextClient != nil {
-			client, nextClient = nextClient, nil
-		}
 		resp, err := client.Do(req)
 		if err != nil {
 			// Dropped connections are replayable (the body is rebuilt each
@@ -295,6 +313,7 @@ func (c *Client) doCopilotRequest(ctx context.Context, method, path string, body
 			if attempt+1 >= c.retry.MaxAttempts {
 				return nil, httpErr
 			}
+			pendingRejection = httpErr
 			continue
 		}
 		if resp.StatusCode == http.StatusRequestTimeout {
@@ -315,6 +334,7 @@ func (c *Client) doCopilotRequest(ctx context.Context, method, path string, body
 						httpErr.Cause = fmt.Errorf("waiting to retry upstream request: %w", err)
 						return nil, httpErr
 					}
+					pendingRejection = httpErr
 					continue
 				}
 			}
@@ -348,6 +368,7 @@ func (c *Client) doCopilotRequest(ctx context.Context, method, path string, body
 				}
 				return nil, fmt.Errorf("waiting to retry upstream request: %w", err)
 			}
+			pendingRejection = rejected
 			if resp.StatusCode >= http.StatusInternalServerError {
 				priorAttemptUncertain = true
 				pendingUncertain = true

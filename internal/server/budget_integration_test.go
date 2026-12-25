@@ -403,3 +403,75 @@ func TestBudgetPreservesMiddleChunkPromptTokensInMessagesChatStream(t *testing.T
 		t.Fatalf("budget = %+v, want reserved 0.325", got)
 	}
 }
+
+func TestBudgetIncompleteNativeUsage(t *testing.T) {
+	model := pricedBudgetModel(t, []string{"/v1/messages"})
+	for _, tt := range []struct{ name, resp string }{
+		{"missing cache total", `{"id":"m","type":"message","content":[],"usage":{"input_tokens":0,"output_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":100000}}}`},
+		{"lost writes in iterations", `{"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":100000,"iterations":[{"type":"compaction","input_tokens":5,"output_tokens":1},{"type":"message","input_tokens":1,"output_tokens":1}]}}`},
+		{"message only after compaction", `{"content":[{"type":"compaction"}],"usage":{"iterations":[{"type":"message","input_tokens":10,"output_tokens":1}]}}`},
+		{"missing message after compaction", `{"content":[{"type":"compaction"},{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":23000,"output_tokens":1000,"iterations":[{"type":"compaction","input_tokens":5,"output_tokens":1}]}}`},
+		{"compaction masks missing message tokens", `{"stop_reason":"end_turn","usage":{"input_tokens":23000,"output_tokens":1000,"iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500},{"type":"message","input_tokens":1,"output_tokens":1}]}}`},
+		{"iterations below reported usage", `{"usage":{"input_tokens":23000,"output_tokens":1000,"iterations":[{"type":"compaction","input_tokens":5,"output_tokens":1},{"type":"message","input_tokens":10,"output_tokens":3}]}}`},
+		{"compaction without iterations", `{"id":"m","type":"message","content":[{"type":"compaction","content":"summary"},{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":23000,"output_tokens":1000}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream := &budgetCopilot{messagesResp: tt.resp}
+			srv, budget := budgetServer(t, model, upstream)
+			res := serveBudgetRequest(srv, http.MethodPost, "/v1/messages", `{"model":"test-model","max_tokens":5000,"messages":[{"role":"user","content":"hello"}]}`)
+			if got := budget.Snapshot(); res.Code != http.StatusOK || !got.AccountingPaused {
+				t.Fatalf("status=%d budget=%+v, want accounting paused", res.Code, got)
+			}
+		})
+	}
+}
+
+type stopWriteFailure struct {
+	*httptest.ResponseRecorder
+	fail, failed bool
+}
+
+func (w *stopWriteFailure) Write(p []byte) (int, error) {
+	if w.fail && bytes.Contains(p, []byte("event: message_stop")) {
+		w.failed = true
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestBudgetNativeStreamCompletion(t *testing.T) {
+	const start = "event: message_start\ndata: " + `{"message":{"usage":{"input_tokens":10}}}` + "\n\n"
+	const compact = "event: content_block_start\ndata: " + `{"content_block":{"type":"compaction"}}` + "\n\n"
+	const delta = "event: message_delta\ndata: " + `{"usage":{"iterations":[{"type":"compaction","input_tokens":10,"output_tokens":5}]}}` + "\n\n"
+	const text = "event: content_block_start\ndata: " + `{"content_block":{"type":"text"}}` + "\n\n"
+	const stop = "event: message_stop\ndata: {}\n\n"
+	for _, tt := range []struct {
+		name, options, events string
+		paused, writeFails    bool
+		reported, reserved    float64
+	}{
+		{"compaction only", "", start + compact + delta + stop, false, false, 0.02, 0},
+		{"missing message iteration", "", start + compact + text + delta + stop, true, false, 0, 0},
+		{"unexpected compaction interrupted", "", start + compact + delta, true, false, 0, 0},
+		{"compaction stop write fails", `"compaction":{"type":"summarize"},`, start + compact + delta + stop, false, true, 0.02, 0},
+		{"client tool interrupted", `"tools":[{"type":"bash_20250124","name":"bash"}],`, start, false, false, 0, 0.21},
+		{"server tool interrupted", `"tools":[{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"}],`, start, true, false, 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			model := pricedBudgetModel(t, []string{"/v1/messages"})
+			model.Capabilities.Limits = state.ModelLimits{MaxContextWindowTokens: 1000, MaxOutputTokens: 100}
+			models := &state.State{}
+			models.SetModels([]state.Model{model})
+			budget, _ := state.NewTokenBudget(100)
+			h := handler.New(handler.Dependencies{State: models, Metrics: &contractMetrics{}, Budget: budget, Copilot: &budgetCopilot{messagesResp: tt.events}})
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{`+tt.options+`"model":"test-model","stream":true,"max_tokens":20,"messages":[{"role":"user","content":"hello"}]}`))
+			w := &stopWriteFailure{ResponseRecorder: httptest.NewRecorder(), fail: tt.writeFails}
+			h.Messages(w, req)
+			got := budget.Snapshot()
+			if w.Code != http.StatusOK || w.failed != tt.writeFails || got.AccountingPaused != tt.paused ||
+				math.Abs(got.ReportedUsageUSD-tt.reported) > 1e-9 || math.Abs(got.ReservedUSD-tt.reserved) > 1e-9 {
+				t.Fatalf("status=%d failed=%t budget=%+v", w.Code, w.failed, got)
+			}
+		})
+	}
+}

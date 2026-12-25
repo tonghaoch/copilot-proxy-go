@@ -34,7 +34,9 @@ func (h *Handler) handleWithChatCompletions(w http.ResponseWriter, r *http.Reque
 	vision := hasVision(req.Messages)
 	slog.Info("chat completions backend", "model", ccReq.Model, "stream", ccReq.Stream,
 		"initiator", initiatorStr(isAgent), "vision", vision)
-	rec.UpstreamAttempted = true
+	if !beginUpstreamAttempt(w, r, rec) {
+		return
+	}
 	resp, err := h.copilot.ProxyChatCompletionEx(r.Context(), body, isAgent, vision)
 	if err != nil {
 		markUpstreamFailure(rec, err)

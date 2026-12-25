@@ -236,12 +236,20 @@ func TestBudgetSeparatesReportedUsageFromUncertainRetries(t *testing.T) {
 }
 
 func TestBudgetFailsClosedWithoutReliableFallbackBounds(t *testing.T) {
+	unbounded := budgetModel(t)
+	long := unbounded.Billing.TokenPrices["long_context"]
+	long.MaxPromptTokens = 0
+	unbounded.Billing.TokenPrices["long_context"] = long
+	unbounded.Capabilities.Limits.MaxOutputTokens = 100
+
 	tests := []struct {
 		name    string
 		model   *Model
 		backend string
 		record  RequestRecord
 	}{
+		{"default tier is only a threshold", unbounded, "messages",
+			RequestRecord{Backend: "messages", UpstreamAttempted: true}},
 		{"missing output limit", budgetModel(t), "messages",
 			RequestRecord{Backend: "messages", UpstreamAttempted: true, InputUsageKnown: true}},
 		{"unknown embeddings batch", budgetModel(t), "embeddings",

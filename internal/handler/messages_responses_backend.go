@@ -30,7 +30,9 @@ func (h *Handler) handleWithResponsesAPI(w http.ResponseWriter, r *http.Request,
 	vision := hasVision(req.Messages)
 	slog.Info("responses API backend", "model", payload.Model, "stream", payload.Stream,
 		"initiator", initiatorStr(isAgent), "vision", vision)
-	rec.UpstreamAttempted = true
+	if !beginUpstreamAttempt(w, r, rec) {
+		return
+	}
 	resp, err := h.copilot.ProxyResponses(r.Context(), body, isAgent, vision)
 	if err != nil {
 		markUpstreamFailure(rec, err)

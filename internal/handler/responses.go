@@ -97,7 +97,9 @@ func (h *Handler) Responses(w http.ResponseWriter, r *http.Request) {
 		api.ForwardError(w, err)
 		return
 	}
-	rec.UpstreamAttempted = true
+	if !beginUpstreamAttempt(w, r, rec) {
+		return
+	}
 	resp, err := h.copilot.ProxyResponses(r.Context(), body, isAgent, vision)
 	if err != nil {
 		markUpstreamFailure(rec, err)

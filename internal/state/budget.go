@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sync"
 )
 
@@ -164,7 +165,23 @@ func (b *TokenBudget) Complete(admission *BudgetAdmission, rec RequestRecord) {
 			b.pause(admission.model.ID, rec.UsageAccountingError)
 			return
 		}
-		if !complete && len(rec.UsageIterations) > 0 {
+		if rec.CompactionObserved && !slices.ContainsFunc(rec.UsageIterations, func(iter TokenUsageIteration) bool {
+			return iter.Type == "compaction"
+		}) {
+			b.pause(admission.model.ID, "upstream omitted the observed compaction charge")
+			return
+		}
+		if rec.CompactionObserved && rec.MessageObserved && !slices.ContainsFunc(rec.UsageIterations, func(iter TokenUsageIteration) bool {
+			return iter.Type == "message"
+		}) {
+			b.pause(admission.model.ID, "upstream omitted the message charge after compaction")
+			return
+		}
+		if rec.RequireIterations && len(rec.UsageIterations) == 0 {
+			b.pause(admission.model.ID, "upstream omitted compaction iteration usage")
+			return
+		}
+		if !complete && (rec.MayHaveMultipleIterations() || len(rec.UsageIterations) > 0) {
 			b.pause(admission.model.ID, "multi-iteration request did not report complete usage")
 			return
 		}
@@ -187,7 +204,9 @@ func (b *TokenBudget) Complete(admission *BudgetAdmission, rec RequestRecord) {
 	}
 	var retryReserve int64
 	var retryPause string
-	if rec.UncertainRetries > 0 {
+	if rec.UncertainRetries > 0 && rec.MayHaveMultipleIterations() {
+		retryPause = "uncertain retry of a multi-iteration request has no cost bound"
+	} else if rec.UncertainRetries > 0 {
 		bound, err := estimateIncompleteTokenCost(admission.model, RequestRecord{Backend: admission.backend})
 		if err != nil {
 			retryPause = err.Error()
@@ -262,10 +281,13 @@ func estimateIncompleteTokenCost(model Model, rec RequestRecord) (int64, error) 
 	if rec.InputTokens < 0 || rec.OutputTokens < 0 || rec.CachedTokens < 0 || rec.CacheCreationTokens < 0 {
 		return 0, errors.New("upstream reported invalid token counts")
 	}
-	maxInput := max(limits.MaxContextWindowTokens, limits.MaxPromptTokens)
-	for _, tier := range model.Billing.TokenPrices {
-		maxInput = max(maxInput, tier.MaxPromptTokens)
+	// With long-context pricing the default tier only marks the price
+	// transition. Only the last tier can bound the whole request.
+	lastTier, ok := model.Billing.TokenPrices["long_context"]
+	if !ok {
+		lastTier = model.Billing.TokenPrices["default"]
 	}
+	maxInput := max(limits.MaxContextWindowTokens, limits.MaxPromptTokens, lastTier.MaxPromptTokens)
 	if maxInput <= 0 {
 		return 0, errors.New("upstream did not report input usage and model input limit is missing")
 	}

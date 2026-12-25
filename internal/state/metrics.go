@@ -37,7 +37,17 @@ type RequestRecord struct {
 	CacheWriteDetailsKnown bool                  `json:"cache_write_details_known,omitempty"`
 	CacheWriteUsageKnown   bool                  `json:"-"`
 	UsageIterations        []TokenUsageIteration `json:"-"`
+	MultiIterationRisk     bool                  `json:"-"`
+	RequireIterations      bool                  `json:"-"`
+	CompactionObserved     bool                  `json:"-"`
+	MessageObserved        bool                  `json:"-"`
 	UsageAccountingError   string                `json:"-"`
+}
+
+// MayHaveMultipleIterations considers both the request options and any
+// evidence of extra billable work in the response.
+func (r *RequestRecord) MayHaveMultipleIterations() bool {
+	return r.MultiIterationRisk || r.RequireIterations || r.CompactionObserved || len(r.UsageIterations) > 1
 }
 
 // TokenUsageIteration holds a single Anthropic sampling or compaction charge.

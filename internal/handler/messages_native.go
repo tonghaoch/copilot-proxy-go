@@ -35,6 +35,9 @@ func (h *Handler) handleWithMessagesAPI(w http.ResponseWriter, r *http.Request, 
 
 	// Strip tools Copilot rejects (e.g. image_generation)
 	stripUnsupportedToolsInMap(payload)
+	if h.budget != nil {
+		recordIterationRisk(payload, rec)
+	}
 
 	// Filter thinking blocks in assistant messages
 	filterThinkingBlocksInMap(payload)
@@ -79,7 +82,9 @@ func (h *Handler) handleWithMessagesAPI(w http.ResponseWriter, r *http.Request, 
 
 	slog.Info("messages API (native)", "model", req.Model, "stream", req.Stream, "vision", vision)
 
-	rec.UpstreamAttempted = true
+	if !beginUpstreamAttempt(w, r, rec) {
+		return
+	}
 	resp, err := h.copilot.ProxyMessages(r.Context(), body, betaHeader, vision, isAgent)
 	if err != nil && strings.HasPrefix(strings.ToLower(r.UserAgent()), "claude-cli/") && rejectsSafeguards(err, payload) {
 		delete(payload, "safeguards")
@@ -119,8 +124,10 @@ func (h *Handler) handleWithMessagesAPI(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 
+		terminal := false
 		if err := h.streams.Read(resp.Body, func(eventType, data string) error {
 			// Sniff token counts from native Anthropic events
+			terminal = eventType == "message_stop"
 			captureNativeTokens(eventType, data, rec)
 
 			if eventType != "" {
@@ -140,6 +147,9 @@ func (h *Handler) handleWithMessagesAPI(w http.ResponseWriter, r *http.Request, 
 			rec.Error = err.Error()
 			slog.Error("native messages streaming error", "error", err)
 		}
+		if !terminal && rec.MayHaveMultipleIterations() {
+			rec.OutputUsageKnown = false
+		}
 	} else {
 		// Non-streaming passthrough — tee body to capture usage
 		var buf bytes.Buffer
@@ -151,11 +161,65 @@ func (h *Handler) handleWithMessagesAPI(w http.ResponseWriter, r *http.Request, 
 
 		// Parse usage from the buffered copy
 		var anthResp struct {
-			Usage *nativeTokenUsage `json:"usage"`
+			Usage      *nativeTokenUsage `json:"usage"`
+			StopReason string            `json:"stop_reason"`
+			Content    []struct {
+				Type string `json:"type"`
+			} `json:"content"`
 		}
 		if json.Unmarshal(buf.Bytes(), &anthResp) == nil {
+			recordNativeStop(rec, anthResp.StopReason)
+			for _, block := range anthResp.Content {
+				recordNativeBlock(rec, block.Type)
+			}
 			captureNativeUsage(rec, anthResp.Usage, true)
 		}
+	}
+}
+
+func recordNativeBlock(rec *state.RequestRecord, kind string) {
+	switch kind {
+	case "compaction":
+		rec.CompactionObserved = true
+	case "text", "thinking", "redacted_thinking", "tool_use", "server_tool_use":
+		rec.MessageObserved = true
+	}
+}
+
+func recordNativeStop(rec *state.RequestRecord, reason string) {
+	switch reason {
+	case "compaction":
+		rec.CompactionObserved = true
+	case "end_turn", "tool_use", "stop_sequence":
+		rec.MessageObserved = true
+	}
+}
+
+// Server tools and automatic compaction can trigger multiple billable
+// iterations. A single model window cannot bound an interrupted request.
+func recordIterationRisk(payload map[string]any, rec *state.RequestRecord) {
+	rec.RequireIterations = payload["compaction"] != nil
+	management, _ := payload["context_management"].(map[string]any)
+	edits, _ := management["edits"].([]any)
+	for _, raw := range edits {
+		edit, _ := raw.(map[string]any)
+		kind, _ := edit["type"].(string)
+		if strings.HasPrefix(kind, "compact_") {
+			rec.MultiIterationRisk = true
+		}
+	}
+	tools, _ := payload["tools"].([]any)
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		kind, _ := tool["type"].(string)
+		// Predefined client tools return control to the caller just like
+		// custom tools. Treat unfamiliar tool types conservatively.
+		if kind == "" || kind == "custom" || strings.HasPrefix(kind, "bash_") ||
+			strings.HasPrefix(kind, "computer_") || strings.HasPrefix(kind, "text_editor_") ||
+			strings.HasPrefix(kind, "memory_") {
+			continue
+		}
+		rec.MultiIterationRisk = true
 	}
 }
 
@@ -194,10 +258,39 @@ type nativeTokenUsage struct {
 	Iterations []json.RawMessage `json:"iterations"`
 }
 
+func validNativeCacheWrites(usage *nativeTokenUsage) bool {
+	if usage.CacheCreation == nil {
+		return true
+	}
+	five, hour := usage.CacheCreation.Ephemeral5m, usage.CacheCreation.Ephemeral1h
+	if five == nil && hour == nil {
+		return true
+	}
+	if usage.CacheCreationInputTokens == nil {
+		return five != nil && hour != nil && *five == 0 && *hour == 0
+	}
+	total := int64(*usage.CacheCreationInputTokens)
+	if total < 0 {
+		return false
+	}
+	var known int64
+	for _, count := range []*int{five, hour} {
+		if count != nil {
+			n := int64(*count)
+			if n < 0 || n > total-known {
+				return false
+			}
+			known += n
+		}
+	}
+	return five == nil || hour == nil || known == total
+}
+
 func captureNativeUsage(rec *state.RequestRecord, usage *nativeTokenUsage, final bool) {
 	if usage == nil {
 		return
 	}
+	invalidCacheWrites := !validNativeCacheWrites(usage)
 	if usage.InputTokens != nil {
 		rec.InputTokens = int64(*usage.InputTokens)
 		rec.InputUsageKnown = true
@@ -220,23 +313,32 @@ func captureNativeUsage(rec *state.RequestRecord, usage *nativeTokenUsage, final
 		}
 		rec.CacheCreationTokens = int64(*usage.CacheCreationInputTokens)
 	}
-	if usage.CacheCreation != nil && usage.CacheCreation.Ephemeral5m != nil && usage.CacheCreation.Ephemeral1h != nil {
-		rec.CacheWrite5mTokens = int64(*usage.CacheCreation.Ephemeral5m)
-		rec.CacheWrite1hTokens = int64(*usage.CacheCreation.Ephemeral1h)
-		rec.CacheWriteDetailsKnown = true
+	if usage.CacheCreation != nil {
+		if usage.CacheCreation.Ephemeral5m != nil && usage.CacheCreation.Ephemeral1h != nil {
+			rec.CacheWrite5mTokens = int64(*usage.CacheCreation.Ephemeral5m)
+			rec.CacheWrite1hTokens = int64(*usage.CacheCreation.Ephemeral1h)
+			rec.CacheWriteDetailsKnown = true
+		} else {
+			rec.CacheWrite5mTokens, rec.CacheWrite1hTokens = 0, 0
+			rec.CacheWriteDetailsKnown = false
+		}
 	}
 	if final {
 		if len(usage.Iterations) > 0 {
-			captureAnthropicIterations(rec, usage.Iterations)
+			captureAnthropicIterations(rec, usage)
 		} else if len(rec.UsageIterations) > 0 {
 			rec.UsageAccountingError = "final Anthropic usage omitted earlier iteration details"
 		}
 	}
+	if invalidCacheWrites && rec.UsageAccountingError == "" {
+		rec.UsageAccountingError = "inconsistent Anthropic cache-write usage"
+	}
 }
 
-func captureAnthropicIterations(rec *state.RequestRecord, raw []json.RawMessage) {
+func captureAnthropicIterations(rec *state.RequestRecord, final *nativeTokenUsage) {
+	raw := final.Iterations
 	iterations := make([]state.TokenUsageIteration, 0, len(raw))
-	var total state.TokenUsageIteration
+	var total, messages state.TokenUsageIteration
 	allInput, allOutput, allDetails := true, true, true
 	add := func(dst *int64, value int64) bool {
 		if value < 0 || value > math.MaxInt64-*dst {
@@ -254,7 +356,14 @@ func captureAnthropicIterations(rec *state.RequestRecord, raw []json.RawMessage)
 			rec.UsageAccountingError = "invalid Anthropic usage iteration"
 			return
 		}
+		if !validNativeCacheWrites(&usage) {
+			rec.UsageAccountingError = "inconsistent Anthropic iteration cache-write usage"
+			return
+		}
 		part := state.TokenUsageIteration{Type: kind.Type}
+		if kind.Type == "compaction" {
+			rec.CompactionObserved = true
+		}
 		if usage.InputTokens != nil {
 			part.InputTokens, part.InputUsageKnown = int64(*usage.InputTokens), true
 		}
@@ -280,12 +389,36 @@ func captureAnthropicIterations(rec *state.RequestRecord, raw []json.RawMessage)
 			rec.UsageAccountingError = "invalid or overflowing Anthropic iteration token usage"
 			return
 		}
+		if part.Type == "message" {
+			// All counts are nonnegative and the total above already fits.
+			messages.InputTokens += part.InputTokens
+			messages.OutputTokens += part.OutputTokens
+			messages.CacheCreationTokens += part.CacheCreationTokens
+			messages.CachedTokens += part.CachedTokens
+		}
 		allInput = allInput && part.InputUsageKnown
 		allOutput = allOutput && part.OutputUsageKnown
 		iterations = append(iterations, part)
 	}
+	// After compaction the final usage describes the sampling, so a
+	// large compaction charge cannot make up for missing message tokens.
+	if rec.CompactionObserved && rec.MessageObserved &&
+		((final.InputTokens != nil && messages.InputTokens < int64(*final.InputTokens)) ||
+			(final.OutputTokens != nil && messages.OutputTokens < int64(*final.OutputTokens)) ||
+			(final.CacheCreationInputTokens != nil && messages.CacheCreationTokens < int64(*final.CacheCreationInputTokens)) ||
+			(final.CacheReadInputTokens != nil && messages.CachedTokens < int64(*final.CacheReadInputTokens))) {
+		rec.UsageAccountingError = "message iterations omit reported sampling usage"
+		return
+	}
+	// Iterations replace the top-level usage, which may cover just the
+	// final sampling. Never discard usage already reported upstream.
+	if total.InputTokens < rec.InputTokens || total.OutputTokens < rec.OutputTokens ||
+		total.CacheCreationTokens < rec.CacheCreationTokens || total.CachedTokens < rec.CachedTokens ||
+		(allDetails && (total.CacheWrite1hTokens < rec.CacheWrite1hTokens || total.CacheWrite5mTokens < rec.CacheWrite5mTokens)) {
+		rec.UsageAccountingError = "Anthropic iteration totals omit reported usage"
+		return
+	}
 	rec.UsageIterations = iterations
-	rec.UsageAccountingError = ""
 	rec.InputTokens, rec.OutputTokens = total.InputTokens, total.OutputTokens
 	rec.CachedTokens, rec.CacheCreationTokens = total.CachedTokens, total.CacheCreationTokens
 	rec.CacheWrite5mTokens, rec.CacheWrite1hTokens = total.CacheWrite5mTokens, total.CacheWrite1hTokens
@@ -308,10 +441,23 @@ func captureNativeTokens(eventType, data string, rec *state.RequestRecord) {
 		}
 	case "message_delta":
 		var evt struct {
+			Delta struct {
+				StopReason string `json:"stop_reason"`
+			} `json:"delta"`
 			Usage *nativeTokenUsage `json:"usage"`
 		}
 		if json.Unmarshal([]byte(data), &evt) == nil {
+			recordNativeStop(rec, evt.Delta.StopReason)
 			captureNativeUsage(rec, evt.Usage, true)
+		}
+	case "content_block_start":
+		var evt struct {
+			ContentBlock struct {
+				Type string `json:"type"`
+			} `json:"content_block"`
+		}
+		if json.Unmarshal([]byte(data), &evt) == nil {
+			recordNativeBlock(rec, evt.ContentBlock.Type)
 		}
 	case "content_block_delta":
 		rec.OutputUsageKnown = false
