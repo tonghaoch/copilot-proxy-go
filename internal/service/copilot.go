@@ -378,6 +378,15 @@ func (c *Client) doCopilotRequest(ctx context.Context, method, path string, body
 		httpErr := api.NewHTTPError(resp)
 		resp.Body.Close()
 		httpErr.PriorAttemptUncertain = priorAttemptUncertain
+		if path == "/responses" && httpErr.StatusCode == http.StatusBadRequest &&
+			!priorAttemptUncertain && attempt+1 < c.retry.MaxAttempts && ctx.Err() == nil {
+			if repaired, ok := withoutRejectedAgentContent(body, httpErr.Body); ok {
+				body = repaired
+				pendingRejection = httpErr
+				slog.Warn("retrying Responses without rejected encrypted agent content", "attempt", attempt+1)
+				continue
+			}
+		}
 		return nil, httpErr
 	}
 	return nil, fmt.Errorf("upstream request retry exhausted")
