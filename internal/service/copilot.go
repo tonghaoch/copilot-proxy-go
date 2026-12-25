@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -378,7 +379,28 @@ func (c *Client) doCopilotRequest(ctx context.Context, method, path string, body
 		httpErr := api.NewHTTPError(resp)
 		resp.Body.Close()
 		httpErr.PriorAttemptUncertain = priorAttemptUncertain
-		return nil, httpErr
+		if path != "/responses" || httpErr.StatusCode != http.StatusBadRequest ||
+			priorAttemptUncertain || attempt+1 >= c.retry.MaxAttempts || ctx.Err() != nil {
+			return nil, httpErr
+		}
+		// A corrected request can be sent immediately unless the upstream asks us to wait.
+		delay, _ := retryAfterDelay(resp.Header)
+		if delay > c.retry.MaxRetryAfter {
+			return nil, httpErr
+		}
+		repaired, ok := withoutRejectedAgentContent(body, httpErr.Body)
+		if !ok {
+			return nil, httpErr
+		}
+		if delay > 0 {
+			if err := c.retry.Wait(ctx, delay); err != nil {
+				httpErr.Cause = fmt.Errorf("waiting to retry upstream request: %w", err)
+				return nil, httpErr
+			}
+		}
+		body = repaired
+		pendingRejection = httpErr
+		slog.Warn("retrying Responses without rejected encrypted agent content", "attempt", attempt+1, "delay", delay)
 	}
 	return nil, fmt.Errorf("upstream request retry exhausted")
 }
@@ -439,16 +461,30 @@ func isRetryableStatus(status int) bool {
 // retryDelay honours Retry-After when present, else exponential backoff. It is
 // returned unclamped; clamping would retry while the window is still open.
 func retryDelay(resp *http.Response, attempt int, policy RetryPolicy) time.Duration {
-	if value := strings.TrimSpace(resp.Header.Get("Retry-After")); value != "" {
-		if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
-			return time.Duration(seconds) * time.Second
-		}
-		if when, err := http.ParseTime(value); err == nil {
-			return max(time.Until(when), 0)
-		}
+	if delay, ok := retryAfterDelay(resp.Header); ok {
+		return delay
 	}
 	delay := policy.BaseDelay << attempt
 	return min(delay, policy.MaxDelay)
+}
+
+func retryAfterDelay(header http.Header) (time.Duration, bool) {
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if value == "" {
+		return 0, false
+	}
+	seconds, err := strconv.ParseUint(value, 10, 64)
+	if err == nil || errors.Is(err, strconv.ErrRange) {
+		// A large delay must not wrap into an immediate retry.
+		if seconds > math.MaxInt64/uint64(time.Second) {
+			return math.MaxInt64, true
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		return max(time.Until(when), 0), true
+	}
+	return 0, false
 }
 
 func drainAndClose(body io.ReadCloser) {
